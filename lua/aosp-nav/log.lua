@@ -47,7 +47,7 @@ local function trim_to_tail(path, size)
 end
 
 local function now()
-  return os.date("!%Y-%m-%dT%H:%M:%S")
+  return os.date("%Y-%m-%dT%H:%M:%S")
 end
 
 function M.init(path, level)

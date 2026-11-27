@@ -1007,7 +1007,7 @@ function M.cached_java_settings(root)
 
   local io_ = fs.io()
   local load_index = function()
-    return mi.load_index(root, function() end, io_.read_file, io_.decode, io_.stat)
+    return mi.load_index(root, log, io_.read_file, io_.decode, io_.stat)
   end
 
   -- sourcePaths are consumed when jdt.ls CREATES the invisible project: the

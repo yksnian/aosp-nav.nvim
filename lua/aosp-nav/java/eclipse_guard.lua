@@ -43,6 +43,7 @@ local state = {
   notified = false,
   touched_session = false,
   root_warned = false,
+  async_inflight = {}, -- folder -> { callback, ... } for an in-progress prewarm/attach scan
 }
 
 ---POSIX-escape glob metacharacters (same escape jdt.ls writes).
@@ -116,6 +117,7 @@ function M._reset_session_flags()
   state.notified = false
   state.touched_session = false
   state.root_warned = false
+  state.async_inflight = {}
 end
 
 ---The exclusion entries the guard contributes to the settings fragment:
@@ -131,6 +133,48 @@ function M.own_exclusions(store, folders, global)
     end
   end
   return out
+end
+
+-- Cache helpers shared by the synchronous and asynchronous pre-start paths.
+-- Both must use the same key/TTL and the same replacement semantics, or a
+-- warm cache written by a prewarm would be ignored (and rescanned) later.
+local function now_ms(now)
+  if type(now) == "function" then
+    return now()
+  end
+  return os.time() * 1000
+end
+
+local function cache_is_warm(g, folder, now)
+  local c = (g.guard_cache or {})[folder]
+  return c ~= nil and type(c.at) == "number" and (now - c.at) < M.CACHE_TTL_MS
+end
+
+local function union_patterns(g)
+  local out = {}
+  for _, pats in pairs(g.guard_exclusions or {}) do
+    for _, p in ipairs(pats) do
+      if not contains(out, p) then
+        out[#out + 1] = p
+      end
+    end
+  end
+  return out
+end
+
+local function persist_report(store, folder, report, at)
+  local g = store:global_load()
+  local patterns = M.patterns_for(report)
+  local excl = g.guard_exclusions or {}
+  -- Replace, not accumulate: a fresh whole-scope scan is the only source of
+  -- truth; a removed .project must stop suppressing indexing.
+  excl[folder] = patterns
+  g.guard_exclusions = excl
+  local cache = g.guard_cache or {}
+  cache[folder] = { at = at, blockers = report.blockers, root_blocked = report.root_blocked }
+  g.guard_cache = cache
+  store:global_save(g)
+  return patterns
 end
 
 ---Synchronous directory listing for the pre-start guard path. The regular
@@ -215,36 +259,230 @@ function M.ensure_exclusions_sync(store, folder, scan_fn)
   end
   local g = store:global_load()
   local norm = pathutil.normalize(folder)
-  local cache = g.guard_cache or {}
-  local c = cache[norm]
-  local warm = c ~= nil and type(c.at) == "number" and (os.time() * 1000 - c.at) < M.CACHE_TTL_MS
-  if not warm then
-    local report = (scan_fn or M.scan_blockers_sync)(norm)
-    local patterns = M.patterns_for(report)
-    local excl = g.guard_exclusions or {}
-    -- Replace, don't accumulate: this is a FRESH scan of the whole scope, so
-    -- patterns whose .project blocker has since been removed must disappear.
-    -- A stale absolute exclude survives forever otherwise, silently
-    -- suppressing jdt.ls indexing of a directory that is now a valid source.
-    excl[norm] = patterns
-    g.guard_exclusions = excl
-    cache[norm] = {
-      at = os.time() * 1000,
-      blockers = report.blockers,
-      root_blocked = report.root_blocked,
-    }
-    g.guard_cache = cache
-    store:global_save(g)
+  if not cache_is_warm(g, norm, now_ms()) then
+    persist_report(store, norm, (scan_fn or M.scan_blockers_sync)(norm), now_ms())
   end
-  local out = {}
-  for _, pats in pairs(g.guard_exclusions or {}) do
-    for _, p in ipairs(pats) do
-      if not contains(out, p) then
-        out[#out + 1] = p
+  return union_patterns(store:global_load())
+end
+
+---Read-only half of the pre-start guard, for the synchronous jdt.ls root_dir
+---hook. Returns (cold, patterns): a warm scope gets the stored union with no
+---I/O at all; a cold scope is reported so the caller can defer attach until
+---an ASYNC scan has written the exclusions. Never scans: a whole-tree walk in
+---root_dir freezes the UI (observed: 82 s on an un-cached AOSP root window).
+function M.warm_exclusions(store, folder, opts)
+  if store == nil or type(folder) ~= "string" or folder == "" then
+    return false, {}
+  end
+  local norm = pathutil.normalize(folder)
+  local g = store:global_load()
+  return not cache_is_warm(g, norm, now_ms(opts and opts.now)), union_patterns(g)
+end
+
+---True while a prewarm/attach scan is already running for this folder. The
+---deferred guard uses this to avoid starting a second full walk of the tree.
+function M.is_scanning(folder)
+  if type(folder) ~= "string" or folder == "" then
+    return false
+  end
+  return state.async_inflight[pathutil.normalize(folder)] ~= nil
+end
+
+---Fast .project scanner: one `rg --files` process instead of a Lua directory
+---walk (measured on the real AOSP root: ~7 s vs 82 s synchronous). Runs
+---entirely off the UI thread via uv.spawn; callback receives a report, or
+---(nil, err) so the caller can fall back to the async tree walk. This is a
+---plain function so specs can inject a hermetic scanner.
+function M._rg_scanner(folder, cb)
+  local uv = vim and (vim.uv or vim.loop) or nil
+  if uv == nil or uv.spawn == nil or uv.new_pipe == nil then
+    cb(nil, "uv.spawn unavailable")
+    return
+  end
+  local stdout = uv.new_pipe(false)
+  local stderr = uv.new_pipe(false)
+  if not stdout or not stderr then
+    cb(nil, "uv.new_pipe failed")
+    return
+  end
+  local args = {
+    "--files",
+    "--hidden",
+    "--no-ignore",
+    "-g",
+    ".project",
+    "-g",
+    "!out",
+    "-g",
+    "!.repo",
+    "-g",
+    "!.git",
+    "-g",
+    "!node_modules",
+    "-g",
+    "!.metadata",
+    folder,
+  }
+  local chunks = {}
+  local err_chunks = {}
+  local code = nil
+  local exited = false
+  local stdout_done = false
+  local finished = false
+  local function finish()
+    if finished or not exited or not stdout_done then
+      return
+    end
+    finished = true
+    pcall(function()
+      stdout:close()
+    end)
+    pcall(function()
+      stderr:close()
+    end)
+    if code ~= 0 and code ~= 1 then
+      cb(nil, "rg exit " .. tostring(code) .. ": " .. table.concat(err_chunks))
+      return
+    end
+    local norm = pathutil.normalize(folder)
+    local blockers = {}
+    local root_blocked = false
+    for line in table.concat(chunks):gmatch("[^\r\n]+") do
+      local dir = line:match("^(.*)/[^/]+$")
+      if dir and dir ~= "" then
+        dir = pathutil.normalize(dir)
+        if dir == norm then
+          root_blocked = true
+        elseif not contains(blockers, dir) then
+          blockers[#blockers + 1] = dir
+        end
+      end
+    end
+    cb({ folder = norm, blockers = blockers, root_blocked = root_blocked })
+  end
+  local handle, err = uv.spawn("rg", {
+    args = args,
+    stdio = { nil, stdout, stderr },
+  }, function(exit_code)
+    code = exit_code
+    exited = true
+    finish()
+  end)
+  stdout:read_start(function(read_err, data)
+    if data then
+      chunks[#chunks + 1] = data
+    end
+    if read_err then
+      err_chunks[#err_chunks + 1] = tostring(read_err)
+    end
+    if data == nil then
+      stdout_done = true
+      finish()
+    end
+  end)
+  stderr:read_start(function(_, data)
+    if data then
+      err_chunks[#err_chunks + 1] = data
+    end
+  end)
+  if not handle then
+    pcall(function()
+      stdout:close()
+    end)
+    pcall(function()
+      stderr:close()
+    end)
+    cb(nil, err or "uv.spawn(rg) failed")
+  end
+end
+
+---Make exclusions ready without blocking: warm scopes callback immediately;
+---cold scopes run ONE shared scan (prewarm and attach coalesce on folder),
+---persist the report with the same cache keys as the sync path, then callback
+---(ok, patterns, scanned). `scanner` / `fallback_scan` / `now` are injectable
+---for plain-Lua specs; the default fallback is the async luv tree walk.
+function M.ensure_exclusions_async(store, folder, cb, opts)
+  opts = opts or {}
+  if store == nil or type(folder) ~= "string" or folder == "" then
+    if cb then
+      pcall(cb, false, {}, false)
+    end
+    return
+  end
+  local norm = pathutil.normalize(folder)
+  local g = store:global_load()
+  if cache_is_warm(g, norm, now_ms(opts.now)) then
+    if cb then
+      pcall(cb, true, union_patterns(g), false)
+    end
+    return
+  end
+  local waiting = state.async_inflight[norm]
+  if waiting then
+    if cb then
+      waiting[#waiting + 1] = cb
+    end
+    return
+  end
+  local callbacks = cb and { cb } or {}
+  state.async_inflight[norm] = callbacks
+
+  local function finish(report, err)
+    if state.async_inflight[norm] == nil then
+      return -- already finished (defensive: a scanner must callback once)
+    end
+    local waiters = state.async_inflight[norm]
+    state.async_inflight[norm] = nil
+    if report then
+      local at = now_ms(opts.now)
+      persist_report(store, norm, report, at)
+      local patterns = union_patterns(store:global_load())
+      for _, f in ipairs(waiters) do
+        pcall(f, true, patterns, true)
+      end
+    else
+      if opts.log then
+        opts.log(
+          string.format("[aosp-nav] eclipse guard: async exclusion scan failed (%s)", tostring(err))
+        )
+      end
+      for _, f in ipairs(waiters) do
+        pcall(f, false, {}, false)
       end
     end
   end
-  return out
+
+  local function fallback()
+    if type(opts.fallback_scan) == "function" then
+      local ok, err = pcall(opts.fallback_scan, norm, finish)
+      if not ok then
+        finish(nil, err)
+      end
+      return
+    end
+    local ok, err = pcall(function()
+      async.run(function()
+        return M.scan_blockers(norm, {})
+      end, function(report)
+        finish(report or nil, "empty scan result")
+      end)
+    end)
+    if not ok then
+      finish(nil, err)
+    end
+  end
+
+  local scanner = opts.scanner or M._rg_scanner
+  local ok, err = pcall(scanner, norm, function(report, scan_err)
+    if report then
+      finish(report)
+    else
+      fallback()
+    end
+  end)
+  if not ok then
+    fallback()
+  end
 end
 
 ---Run the guard over every AOSP workspace folder (async).
@@ -275,6 +513,10 @@ function M.guard(store, detect, log, opts)
     if c and not opts.force and (os.time() * 1000 - c.at) < M.CACHE_TTL_MS then
       reports[#reports + 1] =
         { folder = folder, blockers = c.blockers, root_blocked = c.root_blocked, fresh = false }
+    elseif M.is_scanning(folder) then
+      -- A prewarm / delayed attach is already walking this scope. Starting a
+      -- second full-tree scan here would double the I/O and race on the cache;
+      -- that scan writes the same patterns and the next pass reads them.
     else
       to_scan[#to_scan + 1] = folder
     end

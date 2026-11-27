@@ -60,6 +60,7 @@ local specs = {
   "spec.proc_scan_spec",
   "spec.config_spec",
   "spec.guard_prestart_spec",
+  "spec.guard_async_spec",
   "spec.log_spec",
   "spec.diagnostics_spec",
   "spec.status_spec",

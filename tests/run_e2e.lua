@@ -3154,11 +3154,11 @@ t.describe("E2E: guard exclusions ready before jdtls initialize", function()
     store:global_save(before)
   end)
 
-  t.it("root_dir cold path scans synchronously and persists the exclusions", function()
+  t.it("root_dir cold path defers the scan to start_or_attach (no UI freeze)", function()
     local store = aosp_nav._store()
     local before = store:global_load()
-    -- no cache at all: the hook must scan the scope itself (synchronously)
-    -- and write patterns into the store so the deferred guard won't rescan
+    -- no cache at all: a cold scope must NOT walk the tree inside root_dir
+    -- (that synchronous walk froze the UI for 82 s on an AOSP root window)
     store:global_update(function(g)
       g.guard_cache = nil
       g.guard_exclusions = nil
@@ -3174,52 +3174,87 @@ t.describe("E2E: guard exclusions ready before jdtls initialize", function()
     local guard = require("aosp-nav.java.eclipse_guard")
     local scanned = { n = 0, folder = nil }
     local real_scan = guard.scan_blockers_sync
-    -- hermetic scan: build a .project dir relative to whatever folder the
-    -- hook actually resolves (the scope may be pinned by earlier tests).
-    -- This proves the hook ran a scan (not a store read) on the cold path.
     guard.scan_blockers_sync = function(folder)
       scanned.n = scanned.n + 1
       scanned.folder = folder
-      local blocker_dir = folder .. "/legacy_stub"
-      return real_scan(folder, function(dir)
-        if dir == folder then
-          return { { name = "legacy_stub", type = "directory" } }
-        elseif dir == blocker_dir then
-          return { { name = ".project", type = "file" } }
-        end
-        return {}
-      end)
+      return { blockers = {} }
     end
 
     local opts = fresh_opts()
     aosp_nav.jdtls_opts(opts)
     opts.root_dir(AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java")
     guard.scan_blockers_sync = real_scan
+    t.eq(scanned.n, 0, "cold root_dir does no synchronous tree walk")
+    local early = opts.jdtls
+      and opts.jdtls.init_options
+      and opts.jdtls.init_options.settings
+      and opts.jdtls.init_options.settings.java
+      and opts.jdtls.init_options.settings.java.import
+    t.falsy(
+      early and shim.tbl_contains(early.exclusions, AOSP .. "/legacy_stub"),
+      "no cold-scan exclusion is injected before the async scan"
+    )
 
-    local cold_pattern = scanned.folder .. "/legacy_stub"
-    t.eq(scanned.n, 1, "cold scope scanned exactly once in the hook")
+    -- The async scan runs in the attach wrapper: start_or_attach is delayed
+    -- until it finishes, and the patterns are injected before initialize.
+    local guard_attach = require("aosp-nav.java.guard_attach")
+    guard_attach._reset()
+    local started = 0
+    local base = function(config)
+      started = started + 1
+      return config
+    end
+    local pending_cb
+    local deps = {
+      is_aosp = function(folder)
+        return folder == AOSP
+      end,
+      warm = function(folder)
+        return guard.warm_exclusions(store, folder)
+      end,
+      ensure_async = function(folder, cb)
+        scanned.n = scanned.n + 1
+        scanned.folder = folder
+        pending_cb = cb
+      end,
+    }
+    local wrapped = guard_attach.wrap(base, deps)
+    local function fresh_config()
+      return {
+        root_dir = AOSP,
+        settings = { java = {} },
+        init_options = { settings = { java = {} } },
+      }
+    end
+    local config = fresh_config()
+    wrapped(config)
+    t.eq(started, 0, "start_or_attach waits for the cold scan")
+    t.eq(scanned.n, 1, "the cold scope is scanned exactly once")
+
+    local cold_pattern = AOSP .. "/legacy_stub"
+    -- emulate the scan writing the shared cache, then its completion callback
+    store:global_update(function(g)
+      g.guard_cache = { [AOSP] = { at = os.time() * 1000, blockers = {} } }
+      g.guard_exclusions = { [AOSP] = { cold_pattern } }
+      return g
+    end)
+    pending_cb(true, { cold_pattern }, true)
+    t.eq(started, 1, "start_or_attach resumes after the scan")
     t.truthy(
-      shim.tbl_contains(opts.jdtls.init_options.settings.java.import.exclusions, cold_pattern),
+      shim.tbl_contains(config.init_options.settings.java.import.exclusions, cold_pattern),
       "cold-scan exclusion reaches initializeOptions"
     )
-    local g = store:global_load()
     t.truthy(
-      g.guard_exclusions
-        and shim.tbl_contains(g.guard_exclusions[scanned.folder] or {}, cold_pattern),
-      "cold scan persisted patterns for the deferred guard"
+      shim.tbl_contains(config.settings.java.import.exclusions, cold_pattern),
+      "cold-scan exclusion reaches workspace settings"
     )
-    t.truthy(g.guard_cache and g.guard_cache[scanned.folder], "cold scan persisted a warm cache")
 
-    -- second resolution must hit the cache, not rescan
-    local opts2 = fresh_opts()
-    aosp_nav.jdtls_opts(opts2)
-    guard.scan_blockers_sync = function()
-      scanned.n = scanned.n + 1
-      return { blockers = {} }
-    end
-    opts2.root_dir(AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java")
-    guard.scan_blockers_sync = real_scan
-    t.eq(scanned.n, 1, "warm second start does not rescan")
+    -- warm second start is immediate, no new scan
+    wrapped(fresh_config())
+    t.eq(started, 2, "warm scope attaches without waiting")
+    t.eq(scanned.n, 1, "warm scope does not rescan")
+
+    guard_attach._reset()
     store:global_save(before)
   end)
 

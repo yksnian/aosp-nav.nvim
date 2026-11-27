@@ -1,0 +1,443 @@
+-- guard_async_spec: the non-blocking pre-start guard path.
+-- No vim, no event loop: the scanner and callbacks are injected, so these
+-- specs assert the scheduling / coalescing / injection decisions themselves.
+local t = require("t")
+local guard = require("aosp-nav.java.eclipse_guard")
+local attach = require("aosp-nav.java.guard_attach")
+
+local ROOT = "/aosp"
+
+local function fake_store(global)
+  return {
+    g = global or {},
+    global_load = function(self)
+      return self.g
+    end,
+    global_save = function(self, g)
+      self.g = g
+    end,
+  }
+end
+
+local function warm_store(patterns)
+  return fake_store({
+    guard_exclusions = { [ROOT] = patterns or { ROOT .. "/legacy" } },
+    guard_cache = { [ROOT] = { at = os.time() * 1000, blockers = {} } },
+  })
+end
+
+local function contains(list, v)
+  for _, x in ipairs(list or {}) do
+    if x == v then
+      return true
+    end
+  end
+  return false
+end
+
+local function deps_for(store, opts)
+  opts = opts or {}
+  return {
+    is_aosp = function(folder)
+      return folder == ROOT
+    end,
+    warm = function(folder)
+      return guard.warm_exclusions(store, folder)
+    end,
+    ensure_async = function(folder, cb)
+      opts.scans = (opts.scans or 0) + 1
+      opts.pending = cb
+    end,
+  }
+end
+
+t.describe("warm_exclusions", function()
+  t.it("a fresh cache is warm and returns the stored union without scanning", function()
+    local store = warm_store({ ROOT .. "/legacy" })
+    local cold, pats = guard.warm_exclusions(store, ROOT)
+    t.raw_eq(cold, false)
+    t.truthy(contains(pats, ROOT .. "/legacy"))
+  end)
+
+  t.it("a missing or expired cache is cold", function()
+    t.raw_eq(guard.warm_exclusions(fake_store(), ROOT), true)
+    t.raw_eq(
+      guard.warm_exclusions(fake_store({ guard_cache = { [ROOT] = { at = 0 } } }), ROOT),
+      true
+    )
+  end)
+
+  t.it("nil store / empty folder is not cold", function()
+    t.raw_eq(guard.warm_exclusions(nil, ROOT), false)
+    t.raw_eq(guard.warm_exclusions(fake_store(), ""), false)
+  end)
+end)
+
+t.describe("ensure_exclusions_async", function()
+  t.it("warm scope calls back immediately with no scanner", function()
+    guard._reset_session_flags()
+    local store = warm_store()
+    local calls = 0
+    guard.ensure_exclusions_async(store, ROOT, function(ok, pats, scanned)
+      calls = calls + 1
+      t.raw_eq(ok, true)
+      t.raw_eq(scanned, false)
+      t.truthy(contains(pats, ROOT .. "/legacy"))
+    end, {
+      scanner = function()
+        error("must not scan a warm scope")
+      end,
+    })
+    t.eq(calls, 1)
+  end)
+
+  t.it("cold scope scans once, persists the report and calls back", function()
+    guard._reset_session_flags()
+    local store = fake_store()
+    local scans = 0
+    local callbacks = {}
+    guard.ensure_exclusions_async(store, ROOT, function(ok, pats, scanned)
+      callbacks[#callbacks + 1] = { ok = ok, pats = pats, scanned = scanned }
+    end, {
+      now = function()
+        return 123456
+      end,
+      scanner = function(folder, cb)
+        scans = scans + 1
+        t.raw_eq(folder, ROOT)
+        cb({ folder = folder, blockers = { ROOT .. "/a", ROOT .. "/a" }, root_blocked = false })
+      end,
+    })
+    t.eq(scans, 1)
+    t.eq(#callbacks, 1)
+    t.raw_eq(callbacks[1].ok, true)
+    t.raw_eq(callbacks[1].scanned, true)
+    t.eq(#callbacks[1].pats, 1, "blockers are deduped into patterns")
+    t.eq(store.g.guard_cache[ROOT].at, 123456, "cache timestamp comes from the injected clock")
+    t.eq(#store.g.guard_exclusions[ROOT], 1)
+    t.raw_eq(guard.is_scanning(ROOT), false, "in-flight mark is cleared")
+  end)
+
+  t.it("concurrent callers coalesce on one folder", function()
+    guard._reset_session_flags()
+    local store = fake_store()
+    local scans, callbacks = 0, {}
+    local scanner_cb
+    local opts = {
+      scanner = function(_, cb)
+        scans = scans + 1
+        scanner_cb = cb
+      end,
+    }
+    guard.ensure_exclusions_async(store, ROOT, function()
+      callbacks[#callbacks + 1] = 1
+    end, opts)
+    guard.ensure_exclusions_async(store, ROOT, function()
+      callbacks[#callbacks + 1] = 2
+    end, opts)
+    t.eq(scans, 1)
+    t.raw_eq(guard.is_scanning(ROOT), true)
+    scanner_cb({ folder = ROOT, blockers = {}, root_blocked = false })
+    t.eq(#callbacks, 2, "both callers are served by one scan")
+    t.raw_eq(guard.is_scanning(ROOT), false)
+  end)
+
+  t.it("scanner failure falls back to the async tree walk", function()
+    guard._reset_session_flags()
+    local store = fake_store()
+    local falls, calls = 0, {}
+    guard.ensure_exclusions_async(store, ROOT, function(ok, pats, scanned)
+      calls[#calls + 1] = { ok = ok, pats = pats, scanned = scanned }
+    end, {
+      scanner = function(_, cb)
+        cb(nil, "no rg")
+      end,
+      fallback_scan = function(folder, done)
+        falls = falls + 1
+        done({ folder = folder, blockers = { ROOT .. "/walked" }, root_blocked = false })
+      end,
+    })
+    t.eq(falls, 1)
+    t.eq(calls[1].ok, true)
+    t.truthy(contains(calls[1].pats, ROOT .. "/walked"))
+  end)
+
+  t.it("a failed fallback reports failure without writing a cache", function()
+    guard._reset_session_flags()
+    local store = fake_store()
+    local calls = {}
+    guard.ensure_exclusions_async(store, ROOT, function(ok, pats, scanned)
+      calls[#calls + 1] = { ok = ok, pats = pats, scanned = scanned }
+    end, {
+      scanner = function(_, cb)
+        cb(nil, "no rg")
+      end,
+      fallback_scan = function(_, done)
+        done(nil, "walk failed")
+      end,
+    })
+    t.raw_eq(calls[1].ok, false)
+    t.raw_eq(calls[1].scanned, false)
+    t.falsy(store.g.guard_cache, "failure must not poison the cache")
+    t.raw_eq(guard.is_scanning(ROOT), false)
+  end)
+end)
+
+t.describe("_rg_scanner", function()
+  local saved_vim
+  local function fake_uv(spawn_ok)
+    local pipes = {}
+    local exit_cb
+    local uv = {
+      new_pipe = function()
+        local p = {
+          closed = false,
+          read_cb = nil,
+          close = function(self)
+            self.closed = true
+          end,
+          read_start = function(self, cb)
+            self.read_cb = cb
+          end,
+        }
+        pipes[#pipes + 1] = p
+        return p
+      end,
+      spawn = function(_, _, cb)
+        exit_cb = cb
+        if spawn_ok == false then
+          return nil, "ENOENT"
+        end
+        return {}, nil
+      end,
+    }
+    return uv, pipes, function(code)
+      exit_cb(code)
+    end
+  end
+
+  t.it("parses absolute .project paths, dedupes and flags the root", function()
+    saved_vim = rawget(_G, "vim")
+    local uv, pipes, fire_exit = fake_uv(true)
+    _G.vim = { uv = uv }
+    local got
+    guard._rg_scanner(ROOT, function(report, err)
+      got = { report = report, err = err }
+    end)
+    local stdout = pipes[1]
+    stdout.read_cb(nil, ROOT .. "/a/.project\n" .. ROOT .. "/a/.project\n" .. ROOT .. "/.project\n")
+    stdout.read_cb(nil, nil) -- EOF
+    fire_exit(0) -- rg: 0 = matches, 1 = none
+    _G.vim = saved_vim
+    t.falsy(got.err)
+    t.eq(#got.report.blockers, 1, "duplicate .project dirs are collapsed")
+    t.raw_eq(got.report.blockers[1], ROOT .. "/a")
+    t.raw_eq(got.report.root_blocked, true, "a .project at the scope root is reported separately")
+    t.raw_eq(pipes[2].closed, true, "both pipes are closed on completion")
+  end)
+
+  t.it("an empty result (exit 1) is a valid empty report", function()
+    saved_vim = rawget(_G, "vim")
+    local uv, pipes, fire_exit = fake_uv(true)
+    _G.vim = { uv = uv }
+    local got
+    guard._rg_scanner(ROOT, function(report, err)
+      got = { report = report, err = err }
+    end)
+    pipes[1].read_cb(nil, nil)
+    fire_exit(1)
+    _G.vim = saved_vim
+    t.falsy(got.err)
+    t.eq(#got.report.blockers, 0)
+  end)
+
+  t.it("spawn failure and rg errors report (nil, err) so the caller can fall back", function()
+    saved_vim = rawget(_G, "vim")
+    local uv, pipes, fire_exit = fake_uv(false)
+    _G.vim = { uv = uv }
+    local got
+    guard._rg_scanner(ROOT, function(report, err)
+      got = { report = report, err = err }
+    end)
+    t.falsy(got.report)
+    t.raw_eq(got.err, "ENOENT")
+    t.raw_eq(pipes[1].closed, true, "pipes are closed on spawn failure")
+
+    uv, pipes, fire_exit = fake_uv(true)
+    _G.vim = { uv = uv }
+    got = nil
+    guard._rg_scanner(ROOT, function(report, err)
+      got = { report = report, err = err }
+    end)
+    pipes[1].read_cb(nil, nil)
+    fire_exit(2)
+    _G.vim = saved_vim
+    t.falsy(got.report)
+    t.raw_eq(got.err, "rg exit 2: ")
+  end)
+end)
+
+t.describe("guard_attach.inject", function()
+  t.it("fills settings and both initializationOptions shapes", function()
+    local config = {
+      settings = { java = {} },
+      init_options = { settings = { java = {} } },
+      jdtls = { init_options = { settings = {} } },
+    }
+    attach.inject(config, { ROOT .. "/a", ROOT .. "/a", ROOT .. "/b" })
+    t.eq(#config.settings.java.import.exclusions, 2)
+    t.eq(#config.init_options.settings.java.import.exclusions, 2)
+    t.eq(#config.jdtls.init_options.settings.java.import.exclusions, 2)
+    attach.inject(config, { ROOT .. "/b" })
+    t.eq(#config.settings.java.import.exclusions, 2, "injection is idempotent")
+  end)
+
+  t.it("does nothing for empty patterns or a non-table config", function()
+    attach.inject(nil, { "x" })
+    local config = {}
+    attach.inject(config, {})
+    t.falsy(config.settings, "no empty settings tables are created")
+  end)
+end)
+
+t.describe("guard_attach.wrap", function()
+  t.it("standalone project is passed straight through with zero plugin work", function()
+    local opts = {}
+    local wrapped = attach.wrap(function(config)
+      return "started"
+    end, deps_for(fake_store(), opts))
+    t.raw_eq(wrapped({ root_dir = "/tmp/plain" }), "started")
+    t.falsy(opts.scans, "no scan for a non-AOSP project")
+  end)
+
+  t.it("warm AOSP scope injects and starts synchronously", function()
+    local store = warm_store()
+    local opts = {}
+    local seen
+    local wrapped = attach.wrap(function(config)
+      seen = config
+    end, deps_for(store, opts))
+    local config = { root_dir = ROOT, settings = { java = {} } }
+    wrapped(config)
+    t.raw_eq(seen, config)
+    t.falsy(opts.scans)
+    t.truthy(contains(config.settings.java.import.exclusions, ROOT .. "/legacy"))
+  end)
+
+  t.it("cold AOSP scope delays start and coalesces repeated FileType events", function()
+    guard._reset_session_flags()
+    local store = fake_store()
+    local opts = {}
+    local started = {}
+    local wrapped = attach.wrap(function(config)
+      started[#started + 1] = config
+    end, deps_for(store, opts))
+    local first = { root_dir = ROOT, settings = { java = {} } }
+    wrapped(first)
+    wrapped({ root_dir = ROOT, settings = { java = {} } })
+    t.eq(#started, 0, "no client before the scan finishes")
+    t.eq(opts.scans, 1, "one scan for all pending events")
+
+    store.g.guard_cache = { [ROOT] = { at = os.time() * 1000, blockers = {} } }
+    store.g.guard_exclusions = { [ROOT] = { ROOT .. "/new" } }
+    opts.pending(true, { ROOT .. "/new" }, true)
+    t.eq(#started, 1, "exactly one start after the scan")
+    t.truthy(contains(started[1].settings.java.import.exclusions, ROOT .. "/new"))
+  end)
+
+  t.it("cold scan failure still starts jdt.ls (no exclusions)", function()
+    guard._reset_session_flags()
+    local store = fake_store()
+    local opts = {}
+    local started = 0
+    local wrapped = attach.wrap(function()
+      started = started + 1
+    end, deps_for(store, opts))
+    wrapped({ root_dir = ROOT, settings = { java = {} } })
+    opts.pending(false, {}, false)
+    t.eq(started, 1, "a broken scanner must never leave the user without jdt.ls")
+  end)
+end)
+
+t.describe("guard_attach.prewarm_index", function()
+  t.it("non-AOSP does no work at all", function()
+    local called = 0
+    local deps = {
+      is_aosp = function()
+        return false
+      end,
+      schedule = function(fn)
+        called = called + 1
+        fn()
+      end,
+      warm_index = function()
+        error("must not warm a standalone project")
+      end,
+    }
+    t.raw_eq(attach.prewarm_index("/tmp/plain", deps), false)
+    t.eq(called, 0)
+  end)
+
+  t.it("AOSP root warms once in a scheduled callback with the real logger", function()
+    local scheduled = 0
+    local warmed = {}
+    local logger = function() end
+    local deps = {
+      is_aosp = function(root)
+        return root == ROOT
+      end,
+      schedule = function(fn)
+        scheduled = scheduled + 1
+        fn()
+      end,
+      warm_index = function(root, log)
+        warmed[#warmed + 1] = { root = root, log = log }
+      end,
+      log = logger,
+    }
+    t.raw_eq(attach.prewarm_index(ROOT, deps), true)
+    t.eq(scheduled, 1)
+    t.eq(#warmed, 1)
+    t.raw_eq(warmed[1].root, ROOT)
+    t.raw_eq(warmed[1].log, logger, "non-silent logger reaches the cold parse")
+  end)
+
+  t.it("a failing warm_index cannot break setup", function()
+    local deps = {
+      is_aosp = function()
+        return true
+      end,
+      schedule = function(fn)
+        fn()
+      end,
+      warm_index = function()
+        error("no index on disk")
+      end,
+    }
+    t.raw_eq(attach.prewarm_index(ROOT, deps), true, "the schedule itself still succeeds")
+  end)
+end)
+
+t.describe("guard_attach.prewarm", function()
+  t.it("non-AOSP and warm scopes do no work; cold AOSP starts one scan", function()
+    local store = fake_store()
+    local opts = { scans = 0 }
+    local deps = deps_for(store, opts)
+    local external = {
+      is_aosp = function()
+        return false
+      end,
+      warm = function()
+        error("must not read the store for a standalone project")
+      end,
+      ensure_async = function()
+        error("must not scan a standalone project")
+      end,
+    }
+    t.raw_eq(attach.prewarm("/tmp/plain", external), false)
+    t.raw_eq(attach.prewarm(ROOT, deps_for(warm_store(), opts)), false)
+    t.eq(opts.scans, 0)
+    t.raw_eq(attach.prewarm(ROOT, deps), true)
+    t.eq(opts.scans, 1)
+  end)
+end)

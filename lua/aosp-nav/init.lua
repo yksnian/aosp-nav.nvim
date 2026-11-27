@@ -249,6 +249,43 @@ function M._clear_pinned_folders()
   last_aosp_file = nil
 end
 
+-- The async pre-start guard is shared by startup prewarm and the jdt.ls
+-- attach wrapper. Everything is lazy: `is_aosp` is the only work done for
+-- standalone projects, and a warm scope is just a store read.
+local guard_attach = require("aosp-nav.java.guard_attach")
+local lazy_attach_hook_registered = false
+local function guard_attach_deps()
+  local function safe_log(msg)
+    pcall(log.info, tostring(msg))
+  end
+  return {
+    is_aosp = function(folder)
+      local ok, root = pcall(ar.detect_aosp_root, folder, fs.is_dir, fs.is_file)
+      return ok and root ~= nil
+    end,
+    warm = function(folder)
+      return require("aosp-nav.java.eclipse_guard").warm_exclusions(C.store, folder)
+    end,
+    ensure_async = function(folder, cb)
+      require("aosp-nav.java.eclipse_guard").ensure_exclusions_async(C.store, folder, cb, {
+        log = safe_log,
+      })
+    end,
+    warm_index = function(folder, logger)
+      local io_ = fs.io()
+      require("aosp-nav.jar.module_index").load_index(
+        folder,
+        logger,
+        io_.read_file,
+        io_.decode,
+        io_.stat
+      )
+    end,
+    schedule = vim.schedule,
+    log = safe_log,
+  }
+end
+
 -- ------------------------------------------------------------ setup ----
 
 function M.setup(opts)
@@ -450,6 +487,9 @@ function M.setup(opts)
       if not cfg.enabled then
         return
       end
+      -- nvim-jdtls may be loaded after the opts hook (lazy.nvim FileType
+      -- loading). Idempotent, and a no-op once the wrapper is installed.
+      guard_attach.install(guard_attach_deps())
       local file = vim.api.nvim_buf_get_name(args.buf)
       if file == "" then
         return
@@ -601,6 +641,27 @@ function M.setup(opts)
       session.rerun_all()
     end,
   })
+
+  -- Startup prewarm: on an AOSP cwd, fill the exclusion cache in the
+  -- background before any Java file is opened. A cold scope then reaches a
+  -- warm root_dir/start_or_attach path with no attach delay; a non-AOSP cwd
+  -- does not even fork a process. Cache-warm scopes return immediately.
+  if C.opts.enabled then
+    pcall(function()
+      local root = ar.detect_aosp_root(vim.fn.getcwd(), fs.is_dir, fs.is_file)
+      if root ~= nil then
+        local deps = guard_attach_deps()
+        guard_attach.prewarm(effective_folder(root), deps)
+        -- Same trick for the soong build index: decoding the ~60 MB
+        -- module_bp_java_deps.json costs ~600 ms on a fresh process, and
+        -- jdtls_settings() (called while opening the FIRST java buffer) used
+        -- to pay it synchronously. Parse it once here in an idle tick so the
+        -- first buffer-open is a process-cache hit. Non-AOSP cwds skip this
+        -- entirely; a missing index is a no-op.
+        guard_attach.prewarm_index(root, deps)
+      end
+    end)
+  end
 
   log.info("aosp-nav.nvim " .. M.VERSION .. " ready")
   return M
@@ -858,23 +919,23 @@ function M.jdtls_opts(opts)
     -- if a non-AOSP project was resolved first, it keeps its own root (the
     -- plugin never touches standalone Java projects).
     if folder ~= nil then
-      -- import.exclusions is START-ONLY: jdt.ls reads it during `initialize`
-      -- and never again. The regular eclipse guard scan is deferred past
-      -- activation, so on a large root window it finished minutes AFTER the
-      -- server started — the first import pulled in every stray .project,
-      -- suppressed the invisible project and broke navigation with no way
-      -- to heal a running client. This is the last synchronous point before
-      -- jdt.ls starts (LazyVim calls root_dir before building config.settings
-      -- and start_or_attach), so make the patterns ready HERE: a warm scope
-      -- is a store read; a cold one is scanned once and persisted so the
-      -- deferred guard then hits the cache. Standalone projects (folder=nil)
-      -- are untouched.
+      -- import.exclusions is START-ONLY: jdt.ls reads it during `initialize`.
+      -- A warm scope is a store read, so inject it here. A COLD scope must
+      -- never be walked in this hook: it runs synchronously inside FileType
+      -- and a full-tree scan froze the UI for 82 s on an uncached AOSP root.
+      -- guard_attach delays start_or_attach for that case and injects the
+      -- exclusions after an async scan, still before initialize. Standalone
+      -- projects (folder=nil) are untouched.
       pcall(function()
         local guard = require("aosp-nav.java.eclipse_guard")
-        local pats = guard.ensure_exclusions_sync(C.store, folder)
+        local _, pats = guard.warm_exclusions(C.store, folder)
         if #pats == 0 then
           return
         end
+        -- On a cold scope these are only the patterns already stored for
+        -- other scopes (absolute paths, harmless here). They are a fallback
+        -- if the attach wrapper is not installed yet; the fresh scan adds
+        -- this scope's patterns to the same tables before initialize.
         -- Two distinct tables reach jdt.ls: opts.settings.java (workspace
         -- didChangeConfiguration) and init_settings.java (initialize payload,
         -- shared by opts.init_options and opts.jdtls.init_options). Both need
@@ -936,6 +997,24 @@ function M.jdtls_opts(opts)
       return folder
     end
     return base_root(path)
+  end
+  -- Patch the module function LazyVim calls for every java buffer. Hot scopes
+  -- and non-AOSP projects pass straight through; cold AOSP scopes wait for
+  -- the async scan here (before initialize) instead of in the root_dir hook.
+  local guard_deps = guard_attach_deps()
+  if not guard_attach.install(guard_deps) and not lazy_attach_hook_registered then
+    -- lazy.nvim can load nvim-jdtls after this opts hook; retry on LazyLoad.
+    lazy_attach_hook_registered = true
+    pcall(function()
+      vim.api.nvim_create_autocmd("User", {
+        pattern = "LazyLoad",
+        callback = function(ev)
+          if ev.data == "nvim-jdtls" then
+            guard_attach.install(guard_deps)
+          end
+        end,
+      })
+    end)
   end
   return opts
 end
