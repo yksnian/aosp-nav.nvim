@@ -3594,7 +3594,7 @@ t.describe("E2E: source-only mode (no out)", function()
     local opts = aosp_nav.get_opts()
     local saved_root = opts.android_root
     opts.android_root = nil
-    shim._cwd = "/home/developer" -- health is often launched from outside the tree
+    shim._cwd = "/tmp/aosp-nav-e2e-outside" -- health is often launched from outside the tree
 
     -- current buffer is the health scratch buffer; another buffer holds a
     -- real AOSP file. The scratch URI must never be used as a seed, but the
@@ -3624,7 +3624,7 @@ t.describe("E2E: source-only mode (no out)", function()
     local opts = aosp_nav.get_opts()
     local saved_root = opts.android_root
     opts.android_root = nil
-    shim._cwd = "/home/developer"
+    shim._cwd = "/tmp/aosp-nav-e2e-outside"
     vim.api._buffers[1].name = "health://"
     -- no other buffer, no session root: detection must fail cleanly
 
@@ -3645,7 +3645,7 @@ t.describe("E2E: source-only mode (no out)", function()
     local joined = table.concat(seen.warn, "\n")
     t.falsy(joined:find("health://", 1, true), "scratch buffer URI is not printed")
     t.falsy(joined:find("cwd", 1, true), "cwd is not printed")
-    t.falsy(joined:find("/home/developer", 1, true), "home cwd path is not leaked")
+    t.falsy(joined:find("/tmp/aosp-nav-e2e-outside", 1, true), "outside cwd path is not leaked")
     t.truthy(joined:find("open a java/kotlin/c file", 1, true), "actionable hint remains")
 
     vim.api._buffers[1].name = ""
