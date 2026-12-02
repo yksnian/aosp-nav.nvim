@@ -271,6 +271,151 @@ function M.generated_module_dirs(index, module_dirs)
   return out
 end
 
+---Rel-path prefixes of jars built by PROTO-ONLY modules: a module whose
+---proto.srcs contribute generated classes but whose top-level srcs carry no
+---handwritten .java. Their classes have no .java on disk, so those jars must
+---survive source-root injection.
+---
+---Crucially this is MODULE-granular, unlike generated_module_dirs()'s
+---directory granularity: a proto module frequently shares its dir with an
+---aggregator jar whose classes are 100% duplicated by the injected sources
+---(service-connectivity-stats-protos vs service-connectivity, both under
+---packages/modules/Connectivity/service). Marking the whole dir would keep
+---the aggregator jar and reintroduce the double definitions we drop jars to
+---avoid. Matching `out/soong/.intermediates/<path>/<name>/` pins exactly the
+---proto module's own variants, whatever build variant/kind is on disk.
+---@param index table|nil build index (module_index.load_index result)
+---@param module_dirs string[] injected module dirs (AOSP-relative)
+---@return string[] rel prefixes, each ending in "/"
+local function in_selected_dirs(module_dirs, p)
+  for _, d in ipairs(module_dirs or {}) do
+    if p == d or p:sub(1, #d + 1) == d .. "/" then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_generated_java(src)
+  return type(src) == "string"
+    and src:sub(1, 4) == "out/"
+    and src:sub(-5) == ".java"
+    and src:find("/gen/", 1, true) ~= nil
+end
+
+local function is_handwritten_java(src)
+  return type(src) == "string" and src:sub(-5) == ".java" and src:sub(1, 4) ~= "out/"
+end
+
+function M.generated_proto_prefixes(index, module_dirs)
+  local out = {}
+  if index == nil then
+    return out
+  end
+  for name, e in pairs(index.by_name) do
+    if in_selected_dirs(module_dirs, e.path) then
+      local has_proto = false
+      for _, src in ipairs(e.proto_srcs or {}) do
+        if type(src) == "string" and src:sub(-6) == ".proto" then
+          has_proto = true
+          break
+        end
+      end
+      local handwritten = false
+      for _, src in ipairs(e.srcs or {}) do
+        if is_handwritten_java(src) then
+          handwritten = true
+          break
+        end
+      end
+      if has_proto and not handwritten then
+        out[#out + 1] = INTERMEDIATES_PREFIX .. e.path .. "/" .. name .. "/"
+      end
+    end
+  end
+  return out
+end
+
+---Rel-path prefixes of the FINAL implementation jars that compile
+---statslog-generated Java. Soong records `statslog-*-java-gen` with one
+---out/.../gen/*.java and no jar at all; the generated class lands in the
+---aggregate java_library instead (service-connectivity.jar, service-wifi.jar)
+---while its index entries point at turbine-only paths.
+---
+---The aggregate has no handwritten srcs of its own: it statically links a
+---same-dir sibling module that carries them (`*-pre-jarjar`). That shape
+---pins the final jar precisely, so the pre-jarjar sibling — whose classes
+---are 100% duplicated by the injected source roots — stays dropped, and so
+---do unrelated generated modules in the same directory.
+---@param index table|nil build index
+---@param module_dirs string[] injected module dirs (AOSP-relative)
+---@return string[] rel prefixes, each ending in "/"
+function M.generated_statslog_prefixes(index, module_dirs)
+  local out = {}
+  if index == nil then
+    return out
+  end
+  local gen_dirs = {}
+  for _, e in pairs(index.by_name) do
+    if in_selected_dirs(module_dirs, e.path) then
+      for _, src in ipairs(e.srcs or {}) do
+        if is_generated_java(src) then
+          gen_dirs[e.path] = true
+          break
+        end
+      end
+    end
+  end
+  if next(gen_dirs) == nil then
+    return out
+  end
+
+  local handwritten = {}
+  for name, e in pairs(index.by_name) do
+    if gen_dirs[e.path] then
+      for _, src in ipairs(e.srcs or {}) do
+        if is_handwritten_java(src) then
+          handwritten[e.path] = handwritten[e.path] or {}
+          handwritten[e.path][name] = true
+          break
+        end
+      end
+    end
+  end
+
+  for name, e in pairs(index.by_name) do
+    local siblings = handwritten[e.path]
+    if gen_dirs[e.path] and siblings ~= nil and #(e.jars or {}) > 0 then
+      local pure = true
+      for _, src in ipairs(e.srcs or {}) do
+        if is_handwritten_java(src) then
+          pure = false
+          break
+        end
+      end
+      local links_sibling = false
+      if pure then
+        for _, field in ipairs({ e.static_libs, e.dependencies, e.libs }) do
+          for _, dep in ipairs(field or {}) do
+            if siblings[dep] then
+              links_sibling = true
+              break
+            end
+          end
+          if links_sibling then
+            break
+          end
+        end
+      end
+      if links_sibling then
+        out[#out + 1] = INTERMEDIATES_PREFIX .. e.path .. "/" .. name .. "/"
+      end
+    end
+  end
+  table.sort(out)
+  return out
+end
+
 ---ABI-only jar variants that can be dropped even for a generated-source
 ---module: pure turbine output and the SDK/API stubs. `turbine-combined` is a
 ---built fallback jar and stays, as do javac/combined/jarjar variants.
@@ -294,12 +439,25 @@ end
 ---@param jars string[] absolute jar paths
 ---@param root string AOSP root
 ---@param module_dirs string[] module dirs (root-relative) whose sources are injected
----@param opts table|nil { generated = string[] } from generated_module_dirs()
+---@param opts table|nil {
+---   generated = string[],          -- dirs from generated_module_dirs()
+---   generated_proto = string[],    -- rel prefixes from generated_proto_prefixes()
+---   generated_statslog = string[], -- rel prefixes from generated_statslog_prefixes()
+--- }
 ---@return string[] kept, integer dropped, integer kept_generated
 function M.drop_module_jars(jars, root, module_dirs, opts)
   local generated = {}
   for _, d in ipairs(opts and opts.generated or {}) do
     generated[d] = true
+  end
+  local keep_prefixes = {}
+  for _, group in ipairs({
+    opts and opts.generated_proto or {},
+    opts and opts.generated_statslog or {},
+  }) do
+    for _, p in ipairs(group) do
+      keep_prefixes[#keep_prefixes + 1] = p
+    end
   end
   local prefixes = {}
   for _, d in ipairs(module_dirs or {}) do
@@ -321,10 +479,25 @@ function M.drop_module_jars(jars, root, module_dirs, opts)
         own_dir = p
       end
     end
-    if own_dir ~= nil and not (generated[own_dir.dir] and not is_abi_stub_jar(rel)) then
+    local keep_generated = own_dir ~= nil and generated[own_dir.dir]
+    if not keep_generated then
+      -- A generated-class-only module may live in the same dir as the jar
+      -- whose classes duplicate the injected sources. Pin the exception to
+      -- the exact module prefix so those 100%-overlap jars stay dropped.
+      for _, pfx in ipairs(keep_prefixes) do
+        if rel:sub(1, #pfx) == pfx then
+          keep_generated = true
+          break
+        end
+      end
+    end
+    if keep_generated and is_abi_stub_jar(rel) then
+      keep_generated = false
+    end
+    if own_dir ~= nil and not keep_generated then
       dropped = dropped + 1
     else
-      if own_dir ~= nil and generated[own_dir.dir] then
+      if keep_generated then
         kept_generated = kept_generated + 1
       end
       kept[#kept + 1] = j

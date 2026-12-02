@@ -94,6 +94,11 @@ function M.build_index(parsed)
         idx.by_name[name] = {
           path = p,
           srcs = str_arr(e.srcs),
+          -- Soong records proto inputs under `proto.srcs`, not the top-level
+          -- `srcs` that generated_module_dirs() inspects. A proto-only module
+          -- compiles to a jar of generated classes with no .java on disk, so
+          -- its jar must survive source-root injection.
+          proto_srcs = str_arr(type(e.proto) == "table" and e.proto.srcs or nil),
           static_libs = str_arr(e.static_libs),
           src_jars = str_arr(e.srcjars),
           dependencies = str_arr(e.dependencies),

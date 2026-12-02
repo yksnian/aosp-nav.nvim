@@ -812,6 +812,158 @@ t.describe("jar_plan: generated-source modules keep implementation jars", functi
   end)
 end)
 
+t.describe("jar_plan: proto-only modules keep their generated jars", function()
+  local root = "/aosp"
+  local dir = "packages/modules/Connectivity/service"
+  local proto_mod = "service-connectivity-stats-protos"
+  local agg_mod = "service-connectivity"
+  local proto_prefix = "out/soong/.intermediates/" .. dir .. "/" .. proto_mod .. "/"
+  local agg_prefix = "out/soong/.intermediates/" .. dir .. "/" .. agg_mod .. "/"
+  local proto_jar = "/aosp/" .. proto_prefix .. "android_common/javac/" .. proto_mod .. ".jar"
+  local agg_jar = "/aosp/" .. agg_prefix .. "android_common/combined/" .. agg_mod .. ".jar"
+  -- Soong records proto inputs under proto.srcs; the top-level srcs stay empty.
+  local index = module_index.build_index({
+    [proto_mod] = {
+      path = { dir },
+      proto = { srcs = { dir .. "/src/com/android/metrics/stats.proto" } },
+    },
+    [agg_mod] = {
+      path = { dir },
+      srcs = { dir .. "/src/com/android/server/ConnectivityService.java" },
+    },
+  })
+
+  t.it("index exposes proto.srcs separately from top-level srcs", function()
+    t.raw_eq(#index.by_name[proto_mod].proto_srcs, 1)
+    t.raw_eq(#index.by_name[proto_mod].srcs, 0)
+    t.raw_eq(#index.by_name[agg_mod].proto_srcs, 0)
+  end)
+
+  t.it("flags only the proto module, not its same-dir aggregator", function()
+    t.same_list(jar_plan.generated_proto_prefixes(index, { dir }), { proto_prefix })
+    t.same_list(jar_plan.generated_proto_prefixes(index, { "packages/modules/Wifi/framework" }), {})
+  end)
+
+  t.it("keeps the proto jar but drops the aggregator in the same dir", function()
+    local kept, dropped, kept_generated = jar_plan.drop_module_jars(
+      { proto_jar, agg_jar },
+      root,
+      { dir },
+      { generated_proto = jar_plan.generated_proto_prefixes(index, { dir }) }
+    )
+    t.raw_eq(dropped, 1, "the 100%-overlap aggregator stays dropped")
+    t.raw_eq(kept_generated, 1, "only the proto jar is kept as generated")
+    t.raw_eq(#kept, 1)
+    t.raw_eq(kept[1], proto_jar)
+  end)
+
+  t.it("handles a proto module in a subdirectory of the injected dir", function()
+    local wdir = "packages/modules/Wifi/service"
+    local sub = wdir .. "/proto"
+    local wmod = "wifi-nano-protos"
+    local wprefix = "out/soong/.intermediates/" .. sub .. "/" .. wmod .. "/"
+    local widx = module_index.build_index({
+      [wmod] = { path = { sub }, proto = { srcs = { sub .. "/src/metrics.proto" } } },
+    })
+    t.same_list(jar_plan.generated_proto_prefixes(widx, { wdir }), { wprefix })
+  end)
+
+  t.it("a module with both proto and handwritten srcs is not flagged", function()
+    local mixed = module_index.build_index({
+      ["mixed"] = {
+        path = { dir },
+        proto = { srcs = { dir .. "/src/a.proto" } },
+        srcs = { dir .. "/src/A.java" },
+      },
+    })
+    t.same_list(jar_plan.generated_proto_prefixes(mixed, { dir }), {})
+  end)
+end)
+
+t.describe("jar_plan: statslog generated classes keep the final aggregator jar", function()
+  local root = "/aosp"
+  local dir = "packages/modules/Connectivity/service"
+  local gen = "statslog-connectivity-java-gen"
+  local pre = "service-connectivity-pre-jarjar"
+  local agg = "service-connectivity"
+  local base = "out/soong/.intermediates/" .. dir .. "/"
+  local agg_prefix = base .. agg .. "/"
+  local agg_jar = "/aosp/" .. agg_prefix .. "android_common_apex31/combined/" .. agg .. ".jar"
+  local agg_turbine = "/aosp/" .. agg_prefix .. "android_common/jarjar/turbine/" .. agg .. ".jar"
+  local pre_jar = "/aosp/" .. base .. pre .. "/android_common_apex31/javac/" .. pre .. ".jar"
+  local index = module_index.build_index({
+    [gen] = {
+      path = { dir },
+      srcs = { base .. gen .. "/gen/com/android/server/ConnectivityStatsLog.java" },
+    },
+    [pre] = {
+      path = { dir },
+      srcs = { dir .. "/src/com/android/server/ConnectivityService.java" },
+    },
+    [agg] = {
+      path = { dir },
+      static_libs = { pre },
+      jars = { base .. agg .. "/android_common/jarjar/turbine/" .. agg .. ".jar" },
+    },
+  })
+
+  t.it("flags the final aggregator, not the generator or its pre-jarjar sibling", function()
+    t.same_list(jar_plan.generated_statslog_prefixes(index, { dir }), { agg_prefix })
+    t.same_list(jar_plan.generated_statslog_prefixes(index, { "packages/modules/Wifi/service" }), {})
+    t.same_list(jar_plan.generated_statslog_prefixes(nil, { dir }), {})
+  end)
+
+  t.it("keeps the built aggregator jar but drops the duplicated pre-jarjar jar", function()
+    local kept, dropped, kept_generated = jar_plan.drop_module_jars({ agg_jar, pre_jar }, root, { dir }, {
+      generated_statslog = jar_plan.generated_statslog_prefixes(index, { dir }),
+    })
+    t.raw_eq(dropped, 1)
+    t.raw_eq(kept_generated, 1)
+    t.raw_eq(#kept, 1)
+    t.raw_eq(kept[1], agg_jar)
+  end)
+
+  t.it("still drops the turbine variant of the flagged module", function()
+    local kept, dropped, kept_generated = jar_plan.drop_module_jars({ agg_turbine }, root, { dir }, {
+      generated_statslog = jar_plan.generated_statslog_prefixes(index, { dir }),
+    })
+    t.raw_eq(dropped, 1)
+    t.raw_eq(kept_generated, 0)
+    t.raw_eq(#kept, 0)
+  end)
+
+  t.it("works for the Wifi shape (service-wifi links wifi-service-pre-jarjar)", function()
+    local wdir = "packages/modules/Wifi/service"
+    local wbase = "out/soong/.intermediates/" .. wdir .. "/"
+    local widx = module_index.build_index({
+      ["statslog-wifi-java-gen"] = {
+        path = { wdir },
+        srcs = { wbase .. "statslog-wifi-java-gen/gen/com/android/server/wifi/proto/WifiStatsLog.java" },
+      },
+      ["wifi-service-pre-jarjar"] = {
+        path = { wdir },
+        srcs = { wdir .. "/java/com/android/server/wifi/ClientModeImpl.java" },
+      },
+      ["service-wifi"] = {
+        path = { wdir },
+        dependencies = { "wifi-service-pre-jarjar" },
+        jars = { wbase .. "service-wifi/android_common/jarjar/turbine/service-wifi.jar" },
+      },
+    })
+    t.same_list(jar_plan.generated_statslog_prefixes(widx, { wdir }), { wbase .. "service-wifi/" })
+  end)
+
+  t.it("does not flag generated .java without a handwritten sibling", function()
+    local lone = module_index.build_index({
+      [gen] = {
+        path = { dir },
+        srcs = { base .. gen .. "/gen/com/android/server/ConnectivityStatsLog.java" },
+      },
+    })
+    t.same_list(jar_plan.generated_statslog_prefixes(lone, { dir }), {})
+  end)
+end)
+
 t.describe("jar_plan: unbuilt trees are source-only", function()
   t.it("an empty jar list is not the expected whole-tree list", function()
     local fs = FakeFs.new()

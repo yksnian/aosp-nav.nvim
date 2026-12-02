@@ -82,7 +82,12 @@ end
 ---its source roots are injected: the generated Java has no .java on disk.
 ---Both the scan and the start fragment MUST use this same rule, or the live
 ---push rebuilds the classpath again right after jdt.ls starts.
-local function generated_dirs_for(load_index, injected)
+---
+---AIDL/generated-.java modules are marked at dir level, while proto-only and
+---statslog-final modules are marked at module level (see
+---generated_proto_prefixes / generated_statslog_prefixes) so a same-dir
+---jar with fully duplicated classes is still dropped.
+local function generated_opts_for(load_index, injected)
   if #injected == 0 then
     return {}
   end
@@ -90,7 +95,11 @@ local function generated_dirs_for(load_index, injected)
   if not ok or index == nil then
     return {}
   end
-  return jar_plan.generated_module_dirs(index, injected)
+  return {
+    generated = jar_plan.generated_module_dirs(index, injected),
+    generated_proto = jar_plan.generated_proto_prefixes(index, injected),
+    generated_statslog = jar_plan.generated_statslog_prefixes(index, injected),
+  }
 end
 
 function M._state()
@@ -1071,9 +1080,8 @@ function M.cached_java_settings(root)
         end
       end
     end
-    plan_jars = jar_plan.drop_module_jars(plan_jars, root, injected, {
-      generated = generated_dirs_for(load_index, injected),
-    })
+    plan_jars = jar_plan.drop_module_jars(plan_jars, root, injected,
+      generated_opts_for(load_index, injected))
   end
 
   -- Start-only: large scopes and >100 injected sourcePaths disable autobuild;
@@ -1370,9 +1378,8 @@ function M._scan_root(root)
         end
       end
     end
-    local kept, own_dropped, own_kept = jar_plan.drop_module_jars(jars, root, injected, {
-      generated = generated_dirs_for(load_index, injected),
-    })
+    local kept, own_dropped, own_kept = jar_plan.drop_module_jars(jars, root, injected,
+      generated_opts_for(load_index, injected))
     if own_dropped > 0 then
       jars = kept
       sess.jars = kept
