@@ -909,14 +909,22 @@ t.describe("jar_plan: statslog generated classes keep the final aggregator jar",
 
   t.it("flags the final aggregator, not the generator or its pre-jarjar sibling", function()
     t.same_list(jar_plan.generated_statslog_prefixes(index, { dir }), { agg_prefix })
-    t.same_list(jar_plan.generated_statslog_prefixes(index, { "packages/modules/Wifi/service" }), {})
+    t.same_list(
+      jar_plan.generated_statslog_prefixes(index, { "packages/modules/Wifi/service" }),
+      {}
+    )
     t.same_list(jar_plan.generated_statslog_prefixes(nil, { dir }), {})
   end)
 
   t.it("keeps the built aggregator jar but drops the duplicated pre-jarjar jar", function()
-    local kept, dropped, kept_generated = jar_plan.drop_module_jars({ agg_jar, pre_jar }, root, { dir }, {
-      generated_statslog = jar_plan.generated_statslog_prefixes(index, { dir }),
-    })
+    local kept, dropped, kept_generated = jar_plan.drop_module_jars(
+      { agg_jar, pre_jar },
+      root,
+      { dir },
+      {
+        generated_statslog = jar_plan.generated_statslog_prefixes(index, { dir }),
+      }
+    )
     t.raw_eq(dropped, 1)
     t.raw_eq(kept_generated, 1)
     t.raw_eq(#kept, 1)
@@ -924,9 +932,14 @@ t.describe("jar_plan: statslog generated classes keep the final aggregator jar",
   end)
 
   t.it("still drops the turbine variant of the flagged module", function()
-    local kept, dropped, kept_generated = jar_plan.drop_module_jars({ agg_turbine }, root, { dir }, {
-      generated_statslog = jar_plan.generated_statslog_prefixes(index, { dir }),
-    })
+    local kept, dropped, kept_generated = jar_plan.drop_module_jars(
+      { agg_turbine },
+      root,
+      { dir },
+      {
+        generated_statslog = jar_plan.generated_statslog_prefixes(index, { dir }),
+      }
+    )
     t.raw_eq(dropped, 1)
     t.raw_eq(kept_generated, 0)
     t.raw_eq(#kept, 0)
@@ -938,7 +951,9 @@ t.describe("jar_plan: statslog generated classes keep the final aggregator jar",
     local widx = module_index.build_index({
       ["statslog-wifi-java-gen"] = {
         path = { wdir },
-        srcs = { wbase .. "statslog-wifi-java-gen/gen/com/android/server/wifi/proto/WifiStatsLog.java" },
+        srcs = {
+          wbase .. "statslog-wifi-java-gen/gen/com/android/server/wifi/proto/WifiStatsLog.java",
+        },
       },
       ["wifi-service-pre-jarjar"] = {
         path = { wdir },

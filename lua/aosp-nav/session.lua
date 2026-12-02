@@ -1080,8 +1080,8 @@ function M.cached_java_settings(root)
         end
       end
     end
-    plan_jars = jar_plan.drop_module_jars(plan_jars, root, injected,
-      generated_opts_for(load_index, injected))
+    plan_jars =
+      jar_plan.drop_module_jars(plan_jars, root, injected, generated_opts_for(load_index, injected))
   end
 
   -- Start-only: large scopes and >100 injected sourcePaths disable autobuild;
@@ -1378,8 +1378,8 @@ function M._scan_root(root)
         end
       end
     end
-    local kept, own_dropped, own_kept = jar_plan.drop_module_jars(jars, root, injected,
-      generated_opts_for(load_index, injected))
+    local kept, own_dropped, own_kept =
+      jar_plan.drop_module_jars(jars, root, injected, generated_opts_for(load_index, injected))
     if own_dropped > 0 then
       jars = kept
       sess.jars = kept
