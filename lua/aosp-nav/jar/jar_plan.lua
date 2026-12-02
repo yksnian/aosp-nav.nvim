@@ -152,10 +152,28 @@ end
 ---android.annotation.* WITHOUT `public`. House policy: drop the weaker
 ---provider, never rely on classpath order. Stubs are only dropped while a
 ---superset provider (framework.jar / core-all.jar) remains.
+---Vendor build-time fake libraries live under a `/fake/` intermediates
+---segment (e.g. vendor/.../java_info/fake/<name>).
+---They are compiled against stubbed platform APIs: their `android.util.Log`
+---has only v/d/i/w/e and no DEBUG/VERBOSE constants or wtf(), so jdt.ls —
+---which picks the first `Log` on the classpath — resolves `Log.DEBUG` to a
+---class that has no such field. These jars are compilation aids, never the
+---real implementation, so they must not reach the IDE classpath.
+local function is_fake_jar(j)
+  return j:find("/fake/", 1, true) ~= nil
+end
+
 function M.drop_conflict_stubs(jars)
+  -- Strip fake libraries first so they never shadow real platform classes.
+  local real = {}
+  for _, j in ipairs(jars) do
+    if not is_fake_jar(j) then
+      real[#real + 1] = j
+    end
+  end
   local has_superset = false
   local stubs_present = false
-  for _, j in ipairs(jars) do
+  for _, j in ipairs(real) do
     local b = basename(j)
     if SUPERSET_JARS[b] then
       has_superset = true
@@ -165,10 +183,10 @@ function M.drop_conflict_stubs(jars)
     end
   end
   if not has_superset then
-    return jars, stubs_present
+    return real, stubs_present
   end
   local out = {}
-  for _, j in ipairs(jars) do
+  for _, j in ipairs(real) do
     if not CONFLICT_STUBS[basename(j)] then
       out[#out + 1] = j
     end

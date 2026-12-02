@@ -179,6 +179,29 @@ t.describe("compute_injected_jars", function()
     t.truthy(r.stubs_kept)
   end)
 
+  t.it(
+    "drops /fake/ vendor jars so their stubbed platform classes cannot shadow the real ones",
+    function()
+      local root, fs = make_root(nil, {})
+      local fake_log =
+        "/x/out/soong/.intermediates/vendor/proprietary/some_features/some_features/java_info/fake/vendor_fake_system_properties_lib/android_common/turbine-combined/vendor_fake_system_properties_lib.jar"
+      local real =
+        "/x/out/soong/.intermediates/frameworks/base/api/android_module_lib_stubs_current/android_common/combined/android_module_lib_stubs_current.jar"
+      local r = jar_plan.compute_injected_jars(root, {}, { fake_log, real }, NOOP, { io = fs:io() })
+      t.raw_eq(r.mode, "fallback")
+      t.same_list(r.jars, { real })
+    end
+  )
+
+  t.it("keeps jars whose name contains fake but whose path has no /fake/ segment", function()
+    local root, fs = make_root(nil, {})
+    local fake_device =
+      "/x/out/soong/.intermediates/build/make/tools/aconfig/fake_device_config/fake_device_config/android_common/turbine-combined/fake_device_config.jar"
+    local r = jar_plan.compute_injected_jars(root, {}, { fake_device }, NOOP, { io = fs:io() })
+    t.raw_eq(r.mode, "fallback")
+    t.same_list(r.jars, { fake_device })
+  end)
+
   t.it("falls back when the index is older than the last build", function()
     local root, fs = make_root(
       { app = { path = { "frameworks/base/core/java" }, jars = { "out/j/a.jar" } } },
