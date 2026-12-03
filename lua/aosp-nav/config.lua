@@ -112,6 +112,24 @@ function M.merge(opts)
   return merge_into(deep_copy(M.defaults), opts or {})
 end
 
+---User-only exclusion lists. The built-in defaults are for the soong scan
+---(where a full list is available and dropping redundant stubs is safe);
+---they MUST NOT be replayed at the jar-plan exit, where a "stub"-named jar
+---can be the closure's only provider of a generated class. Only entries the
+---user wrote are eligible for that second pass.
+function M.user_exclusions(cfg)
+  local user = cfg and cfg.exclude or {}
+  return {
+    jars = user.jars or {},
+    paths = user.paths or {},
+    globs = user.globs or {},
+  }
+end
+
+function M.has_user_exclusions(ex)
+  return #(ex.jars or {}) > 0 or #(ex.paths or {}) > 0 or #(ex.globs or {}) > 0
+end
+
 ---Effective exclusion lists: built-in defaults + user entries (dedup).
 ---There is no "replace" mode: the defaults cover stubs that must stay out
 ---of the classpath, and a user disabling them silently breaks navigation.

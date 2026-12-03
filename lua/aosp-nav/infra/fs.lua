@@ -79,6 +79,20 @@ function M.read_tail(p, bytes)
   return data
 end
 
+---Sync ranged read (0-based offset). Used by the ZIP central-directory
+---reader: a jar's class list lives at the END of the file, so parsing it
+---must never load the whole jar into memory.
+function M.read_range(p, offset, bytes)
+  local f = io.open(p, "rb")
+  if not f then
+    return nil
+  end
+  f:seek("set", offset)
+  local data = f:read(bytes)
+  f:close()
+  return data
+end
+
 ---Sync list_dir: names (both files and dirs), or nil when unreadable.
 function M.list_dir(p)
   local handle = uv().fs_scandir(p)
@@ -165,6 +179,7 @@ function M.io()
     stat = M.stat,
     read_file = M.read_file,
     read_tail = M.read_tail,
+    read_range = M.read_range,
     decode = M.json_decode,
     list_dir = M.list_dir,
     is_file = M.is_file,

@@ -80,7 +80,7 @@ require("aosp-nav").setup({
   enabled = true,
   android_root = nil,           -- omit to auto-detect the tree from the open file
   scope = "auto",               -- "auto" or "tree"
-  exclude = { jars = {}, paths = {}, globs = {} },   -- extra jar filters
+  exclude = { jars = {}, paths = {}, globs = {} },   -- extra jar filters (also applied to the closure)
   source_roots = {},            -- extra source directories
   kotlin = { enabled = true },
   cpp = { enabled = true },
@@ -90,6 +90,7 @@ require("aosp-nav").setup({
 
 - `scope = "auto"` (default) derives the scope from your cwd / current file and pins it on first use — light when you work inside one module.
 - `scope = "tree"` always uses the whole checkout — steadier when you jump between modules or open files from history.
+- `exclude` rules you configure are applied both to the soong scan and to the final closure/fallback classpath. Built-in defaults are only used by the scan. Before a user rule removes a jar from the closure, the plugin checks its class list: a jar whose classes have no other provider is kept with a warning in `:Aosp` / `L` (the same happens if the class list cannot be read).
 - `:AospModules` or `source_roots` chooses the modules whose real sources you can jump into; everything else still resolves through jars.
 - Java autobuild is derived automatically (off for whole-tree scope); `:Aosp` shows why.
 

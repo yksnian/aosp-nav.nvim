@@ -34,6 +34,7 @@ local cache_model = require("aosp-nav.core.cache_model")
 local config_mod = require("aosp-nav.config")
 local defaults_mod = require("aosp-nav.defaults")
 local filters_mod = require("aosp-nav.core.filters")
+local exit_filter = require("aosp-nav.core.exit_filter")
 local scanner = require("aosp-nav.core.scanner")
 local selector = require("aosp-nav.core.selector")
 local jar_plan = require("aosp-nav.jar.jar_plan")
@@ -1083,6 +1084,14 @@ function M.cached_java_settings(root)
     plan_jars =
       jar_plan.drop_module_jars(plan_jars, root, injected, generated_opts_for(load_index, injected))
   end
+  -- User-configured excludes also apply at the closure/fallback exit: the
+  -- soong scan filtered them on the full list, but the closure is computed
+  -- from the build index and never sees FilterEngine. Built-in defaults are
+  -- NOT replayed here (a generated class may live in a stub-named jar);
+  -- jars with classes nobody else provides are kept with a warning.
+  if plan_jars ~= nil then
+    plan_jars = exit_filter.apply(plan_jars, root, cfg, log, { io = io_ })
+  end
 
   -- Start-only: large scopes and >100 injected sourcePaths disable autobuild;
   -- jar count is not a cost signal (see autobuild_decision).
@@ -1396,6 +1405,20 @@ function M._scan_root(root)
         )
       )
     end
+  end
+
+  -- Final exit gate: user excludes (never the built-in defaults) apply to
+  -- the closure/fallback result too. sess.plan.jars is updated so the panel
+  -- and the rescan summary describe the list that is actually injected.
+  local filtered, exit_stats = exit_filter.apply(jars, root, cfg, log, { io = io_ })
+  if exit_stats.dropped > 0 then
+    jars = filtered
+    sess.jars = jars
+    if sess.plan then
+      sess.plan.jars = jars
+    end
+    sess.user_jars_dropped = exit_stats.dropped
+    sess.user_jars_kept = exit_stats.skipped
   end
 
   -- ---------------------------------------------------- settings --

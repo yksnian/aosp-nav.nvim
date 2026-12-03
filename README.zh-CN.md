@@ -79,7 +79,7 @@ require("aosp-nav").setup({
   enabled = true,
   android_root = nil,           -- 不填则按打开的文件自动探测树根
   scope = "auto",               -- "auto" 或 "tree"
-  exclude = { jars = {}, paths = {}, globs = {} },   -- 额外的 jar 过滤规则
+  exclude = { jars = {}, paths = {}, globs = {} },   -- 额外的 jar 过滤规则（也会作用于 closure）
   source_roots = {},            -- 额外的源码目录
   kotlin = { enabled = true },
   cpp = { enabled = true },
@@ -89,6 +89,7 @@ require("aosp-nav").setup({
 
 - `scope = "auto"`（默认）：按 cwd / 当前文件推导范围并在首次使用时锁定 —— 长期在单个模块内工作时更轻。
 - `scope = "tree"`：始终以整棵 checkout 为范围 —— 经常跨模块跳转或从历史记录打开文件时更稳定。
+- 你配置的 `exclude` 规则同时作用于 soong 扫描和最终的 closure/fallback classpath；内置默认规则只在扫描阶段生效。用户规则要从 closure 中删除某个 jar 前，插件会检查其类清单：若存在其它 jar 都提供不了的类，或类清单无法读取，则保留该 jar 并在 `:Aosp` / `L` 中告警。
 - `:AospModules` 或 `source_roots` 选择要跳进真实源码的模块；其他模块仍走 jar 导航。
 - Java autobuild 自动派生（整树范围下关闭）；`:Aosp` 面板显示原因。
 

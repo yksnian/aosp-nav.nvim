@@ -32,6 +32,7 @@ local specs = {
   "spec.regex_spec",
   "spec.async_spec",
   "spec.filters_spec",
+  "spec.exit_filter_spec",
   "spec.scanner_spec",
   "spec.selector_spec",
   "spec.cache_model_spec",
