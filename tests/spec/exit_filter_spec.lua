@@ -123,6 +123,36 @@ t.describe("exit_filter", function()
     t.same_list(kept, { other })
   end)
 
+  t.it("stops reading providers once every needed class has a second home", function()
+    fresh()
+    local victim = candidate("stubs.jar")
+    local first, second, third = provider("a.jar"), provider("b.jar"), provider("c.jar")
+    local io_ = io_for({
+      [victim] = fake_jar({ "com/Foo", "com/Bar" }),
+      [first] = fake_jar({ "com/Foo", "com/Bar" }),
+      [second] = fake_jar({ "com/OnlySecond" }),
+      [third] = fake_jar({ "com/OnlyThird" }),
+    })
+    local reads = {}
+    local read_tail = io_.read_tail
+    io_.read_tail = function(p, bytes)
+      if p ~= victim then
+        reads[p] = (reads[p] or 0) + 1
+      end
+      return read_tail(p, bytes)
+    end
+    local cfg = config.merge({ exclude = { jars = { "^stubs\\.jar$" } } })
+    local kept, stats = exit_filter.apply({ victim, first, second, third }, ROOT, cfg, nil, {
+      io = io_,
+    })
+    t.raw_eq(stats.dropped, 1)
+    t.raw_eq(stats.skipped, 0)
+    t.raw_eq(reads[first], 1)
+    t.raw_eq(reads[second], nil)
+    t.raw_eq(reads[third], nil)
+    t.same_list(kept, { first, second, third })
+  end)
+
   t.it("keeps a matched jar with classes nobody else provides and warns", function()
     fresh()
     local victim, other = candidate("stubs.jar"), provider("other.jar")

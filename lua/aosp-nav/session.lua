@@ -1091,6 +1091,12 @@ function M.cached_java_settings(root)
   -- jars with classes nobody else provides are kept with a warning.
   if plan_jars ~= nil then
     plan_jars = exit_filter.apply(plan_jars, root, cfg, log, { io = io_ })
+    -- The closure only sorts lexicographically. Restore the legacy
+    -- dirPriority order here so a stub in a lower-priority directory cannot
+    -- win by path order when JDT takes the first classpath match.
+    if plan ~= nil and plan.mode == "closure" then
+      selector.apply_dir_priority(plan_jars, defaults_mod.defaults)
+    end
   end
 
   -- Start-only: large scopes and >100 injected sourcePaths disable autobuild;
@@ -1419,6 +1425,16 @@ function M._scan_root(root)
     end
     sess.user_jars_dropped = exit_stats.dropped
     sess.user_jars_kept = exit_stats.skipped
+  end
+  -- Keep the live push byte-for-byte aligned with the start fragment: sort
+  -- closure plans by dirPriority after the exit filter, before jdt.ls sees
+  -- the classpath. Full-tree plans were already sorted when cached.
+  if plan ~= nil and plan.mode == "closure" then
+    selector.apply_dir_priority(jars, defaults)
+    sess.jars = jars
+    if sess.plan then
+      sess.plan.jars = jars
+    end
   end
 
   -- ---------------------------------------------------- settings --

@@ -82,19 +82,48 @@ function M.apply(jars, root, cfg, log, opts)
   end
 
   local io_ = opts and opts.io
+
+  -- Read the candidates first: they define exactly which classes need a
+  -- second provider. Reading every other jar up front made a user exclude on
+  -- a small stub scan the whole 377-jar closure, so keep an explicit "needed"
+  -- set and stop as soon as it is empty.
+  local candidate_classes = {}
+  local needed = {}
+  for _, j in ipairs(candidates) do
+    local classes = zip_classes.classes(j, io_)
+    candidate_classes[#candidate_classes + 1] = classes
+    if classes ~= nil then
+      for name in pairs(classes) do
+        needed[name] = true
+      end
+    end
+  end
+
   local covered = {}
   local proofs = 0
-  for _, j in ipairs(others) do
-    if add_classes(covered, zip_classes.classes(j, io_)) then
-      proofs = proofs + 1
+  if next(needed) ~= nil then
+    for _, j in ipairs(others) do
+      local classes = zip_classes.classes(j, io_)
+      if classes ~= nil then
+        proofs = proofs + 1
+        for name in pairs(classes) do
+          if needed[name] then
+            covered[name] = true
+            needed[name] = nil
+          end
+        end
+        if next(needed) == nil then
+          break
+        end
+      end
     end
   end
 
   local removable = {}
   local skipped = 0
-  for _, j in ipairs(candidates) do
-    local classes = zip_classes.classes(j, io_)
-    if classes == nil or covered == nil then
+  for idx, j in ipairs(candidates) do
+    local classes = candidate_classes[idx]
+    if classes == nil then
       skipped = skipped + 1
       warn(
         string.format(
