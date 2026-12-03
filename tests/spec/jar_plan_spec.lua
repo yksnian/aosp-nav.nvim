@@ -193,6 +193,25 @@ t.describe("compute_injected_jars", function()
     end
   )
 
+  t.it("drops AOSP turbine stubs with an incomplete android.util.Log", function()
+    local root, fs = make_root(nil, {})
+    local sysprop =
+      "/x/out/soong/.intermediates/system/tools/sysprop/sysprop-library-stub-platform/android_common/turbine-combined/sysprop-library-stub-platform.jar"
+    local okhttp =
+      "/x/out/soong/.intermediates/external/okhttp/okhttp-android-util-log/android_common/turbine-combined/okhttp-android-util-log.jar"
+    local real =
+      "/x/out/soong/.intermediates/frameworks/base/api/android_module_lib_stubs_current/android_common/combined/android_module_lib_stubs_current.jar"
+    local r = jar_plan.compute_injected_jars(
+      root,
+      {},
+      { sysprop, okhttp, real },
+      NOOP,
+      { io = fs:io() }
+    )
+    t.raw_eq(r.mode, "fallback")
+    t.same_list(r.jars, { real })
+  end)
+
   t.it("keeps jars whose name contains fake but whose path has no /fake/ segment", function()
     local root, fs = make_root(nil, {})
     local fake_device =

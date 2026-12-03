@@ -50,6 +50,15 @@ local SUPERSET_JARS = {
   ["core-all.jar"] = true,
 }
 
+---AOSP-built turbine stubs whose android.util.Log is incomplete (only v(),
+---no DEBUG/VERBOSE constants and no wtf()). Every class they carry is also
+---present in the full android stubs, so dropping them loses no jump targets
+---while preventing them from shadowing the real Log via classpath order.
+local INCOMPLETE_LOG_STUBS = {
+  ["sysprop-library-stub-platform.jar"] = true,
+  ["okhttp-android-util-log.jar"] = true,
+}
+
 local function basename(p)
   return p:match("[^/]+$") or p
 end
@@ -160,7 +169,7 @@ end
 ---class that has no such field. These jars are compilation aids, never the
 ---real implementation, so they must not reach the IDE classpath.
 local function is_fake_jar(j)
-  return j:find("/fake/", 1, true) ~= nil
+  return j:find("/fake/", 1, true) ~= nil or INCOMPLETE_LOG_STUBS[basename(j)] == true
 end
 
 function M.drop_conflict_stubs(jars)
