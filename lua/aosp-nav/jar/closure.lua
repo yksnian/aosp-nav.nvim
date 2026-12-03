@@ -30,6 +30,8 @@ end
 ---opts: {
 ---   common_modules = { name, ... },            -- jars join unconditionally
 ---   exists = function(rel) -> bool,           -- disk check (optional)
+---   is_weak = function(rel) -> bool,          -- resource/ABI stub, not a
+---                                             -- real implementation (optional)
 ---   rescue = function(name, entry) -> rel|nil,-- variant fallback (optional)
 --- }
 ---Returns {
@@ -53,24 +55,42 @@ function M.closure_jars(index, module_dirs, opts)
   local function collect(name, e)
     local got = 0
     local rejected = {}
+    local weak = {}
     for _, rel in ipairs(e.jars or {}) do
       -- tree-relative paths only; subject to the caller's disk check
       if not is_safe_rel(rel) then
         rejected[#rejected + 1] = rel
       elseif opts.exists and not opts.exists(rel) then
         rejected[#rejected + 1] = rel
+      elseif opts.is_weak and opts.is_weak(rel) then
+        -- A resource R.jar or pre-jarjar turbine stub is not the module's
+        -- implementation. Do not count it as a provider below.
+        weak[#weak + 1] = rel
       else
         jars[rel] = true
         got = got + 1
       end
     end
-    -- variant fallback: every index entry is missing, but this tree may
-    -- have built another variant of the same module
-    if got == 0 and #rejected > 0 and opts.rescue and e.path then
+    -- Variant fallback runs when no real provider survived: either all
+    -- index entries are missing, or the only surviving ones are weak.
+    -- Without this, a present R.jar makes the module look "built" and the
+    -- real combined/javac jar is never injected (TetheringNext on a tree
+    -- built with apex variants).
+    if got == 0 and (#rejected > 0 or #weak > 0) and opts.rescue and e.path then
       local alt = opts.rescue(name, e)
       if is_safe_rel(alt) then
         jars[alt] = true
         return 1, true
+      end
+    end
+    -- No real provider survived and rescue failed: weak jars stay in the
+    -- plan. They are worse than an implementation jar but still better
+    -- than losing R/ABI classes. When a real provider exists, weak jars
+    -- are replaced by it instead.
+    if got == 0 then
+      for _, rel in ipairs(weak) do
+        jars[rel] = true
+        got = got + 1
       end
     end
     for _, r in ipairs(rejected) do

@@ -172,6 +172,80 @@ t.describe("closure_jars", function()
     t.raw_eq(r.dropped, 2)
   end)
 
+  t.it("rescues when the only surviving index jar is a weak R.jar", function()
+    local idx = mi.build_index({
+      app = {
+        path = { "p" },
+        jars = { "out/soong/.intermediates/p/app/android_common_apex31/busybox/R.jar" },
+      },
+    })
+    local r = closure.closure_jars(idx, { "p" }, {
+      exists = function(rel)
+        return rel:find("/busybox/R.jar", 1, true) ~= nil
+      end,
+      is_weak = function(rel)
+        return rel:find("/busybox/R.jar", 1, true) ~= nil
+      end,
+      rescue = function(name)
+        if name == "app" then
+          return "out/soong/.intermediates/p/app/android_common_apex31/combined/app.jar"
+        end
+        return nil
+      end,
+    })
+    t.same_list(r.jars, { "out/soong/.intermediates/p/app/android_common_apex31/combined/app.jar" })
+    t.raw_eq(r.rescued, 1)
+    t.raw_eq(r.starved, 0)
+  end)
+
+  t.it("keeps a weak provider when no built variant can be rescued", function()
+    local idx = mi.build_index({
+      app = {
+        path = { "p" },
+        jars = { "out/soong/.intermediates/p/app/android_common_apex31/busybox/R.jar" },
+      },
+    })
+    local r = closure.closure_jars(idx, { "p" }, {
+      exists = function()
+        return true
+      end,
+      is_weak = function(rel)
+        return rel:find("/busybox/R.jar", 1, true) ~= nil
+      end,
+      rescue = function()
+        return nil
+      end,
+    })
+    t.same_list(r.jars, { "out/soong/.intermediates/p/app/android_common_apex31/busybox/R.jar" })
+    t.raw_eq(r.rescued, 0)
+    t.raw_eq(r.starved, 0)
+  end)
+
+  t.it("does not rescue when a real provider survives beside a weak jar", function()
+    local idx = mi.build_index({
+      app = {
+        path = { "p" },
+        jars = {
+          "out/j/real.jar",
+          "out/soong/.intermediates/p/app/android_common_apex31/busybox/R.jar",
+        },
+      },
+    })
+    local r = closure.closure_jars(idx, { "p" }, {
+      exists = function()
+        return true
+      end,
+      is_weak = function(rel)
+        return rel:find("/busybox/R.jar", 1, true) ~= nil
+      end,
+      rescue = function()
+        error("rescue must not run when a real provider is present")
+      end,
+    })
+    t.same_list(r.jars, { "out/j/real.jar" })
+    t.raw_eq(r.rescued, 0)
+  end)
+
   t.it("reports selected dirs missing from the index", function()
     local r = closure.closure_jars(fixture(), { "frameworks/base/core/java", "gone" })
     t.same_list(r.unknown_seeds, { "gone" })

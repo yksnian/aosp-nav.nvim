@@ -63,6 +63,18 @@ local function basename(p)
   return p:match("[^/]+$") or p
 end
 
+---Index jars that are not the module's implementation: Soong's generated
+---R.jar (only resource R classes) and the pre-jarjar turbine ABI stub.
+---A module whose only surviving index jar is weak still needs variant
+---rescue — otherwise e.g. TetheringNext injects busybox/R.jar and never
+---gets combined/TetheringNext.jar (where Tethering.java's classes live).
+local function is_weak_provider(rel)
+  if basename(rel) == "R.jar" then
+    return true
+  end
+  return rel:find("/jarjar/turbine/", 1, true) ~= nil
+end
+
 ---true when the effective module selection is itself a test tree (the
 ---window folder is test-scoped, or a selected dir contains a test segment):
 ---the closure cannot reach test-support jars, so they join the common set.
@@ -711,6 +723,7 @@ function M.compute_injected_jars(root, selected_module_dirs, full_jars, log, opt
   local r = closure.closure_jars(index, seeds, {
     common_modules = common_modules,
     exists = exists,
+    is_weak = is_weak_provider,
     rescue = function(name, e)
       return M.rescue_built_jar(root, name, e.path, io_)
     end,
@@ -762,7 +775,7 @@ function M.compute_injected_jars(root, selected_module_dirs, full_jars, log, opt
   if r.rescued > 0 then
     log(
       string.format(
-        "[aosp-nav] jarPlan: %d module(s) recovered through variant fallback (index variant missing, a built javac/combined variant used)",
+        "[aosp-nav] jarPlan: %d module(s) recovered through variant fallback (index variant missing or only a weak R.jar/turbine stub, a built javac/combined variant used)",
         r.rescued
       )
     )

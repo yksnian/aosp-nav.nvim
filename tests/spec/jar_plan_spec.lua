@@ -492,6 +492,89 @@ t.describe("compute_injected_jars", function()
     t.raw_eq(r.starved, 0)
   end)
 
+  t.it("replaces a present busybox/R.jar with the real combined jar", function()
+    local base =
+      "out/soong/.intermediates/packages/modules/Connectivity/Tethering/TetheringNext/android_common_apex31"
+    local root, fs = make_root({
+      app = {
+        path = { "packages/modules/Connectivity/Tethering" },
+        jars = { "out/j/a.jar" },
+        dependencies = { "TetheringNext" },
+      },
+      TetheringNext = {
+        path = { "packages/modules/Connectivity/Tethering" },
+        jars = {
+          "out/soong/.intermediates/packages/modules/Connectivity/Tethering/TetheringNext/android_common/jarjar/turbine/TetheringNext.jar",
+          "out/soong/.intermediates/packages/modules/Connectivity/Tethering/TetheringNext/android_common/busybox/R.jar",
+          base .. "/jarjar/turbine/TetheringNext.jar",
+          base .. "/busybox/R.jar",
+        },
+      },
+    }, {
+      "out/j/a.jar",
+      base .. "/busybox/R.jar",
+      base .. "/combined/TetheringNext.jar",
+    })
+    jar_plan._reset_closure_cache()
+    local r = jar_plan.compute_injected_jars(
+      root,
+      { "packages/modules/Connectivity/Tethering" },
+      FULL,
+      NOOP,
+      { io = fs:io() }
+    )
+    t.raw_eq(r.mode, "closure")
+    local want = path.join(root, base .. "/combined/TetheringNext.jar")
+    local rjar = path.join(root, base .. "/busybox/R.jar")
+    local found, found_r = false, false
+    for _, j in ipairs(r.jars) do
+      if j == want then
+        found = true
+      end
+      if j == rjar then
+        found_r = true
+      end
+    end
+    t.truthy(found, "the real implementation jar enters the plan")
+    t.falsy(found_r, "R.jar must not be injected in place of the implementation")
+    t.raw_eq(r.rescued, 1)
+    t.raw_eq(r.starved, 0)
+  end)
+
+  t.it("keeps R.jar when no built variant can be rescued", function()
+    local base =
+      "out/soong/.intermediates/packages/modules/Connectivity/Tethering/TetheringNext/android_common_apex31"
+    local root, fs = make_root({
+      app = {
+        path = { "packages/modules/Connectivity/Tethering" },
+        jars = { "out/j/a.jar" },
+        dependencies = { "TetheringNext" },
+      },
+      TetheringNext = {
+        path = { "packages/modules/Connectivity/Tethering" },
+        jars = { base .. "/busybox/R.jar" },
+      },
+    }, { "out/j/a.jar", base .. "/busybox/R.jar" })
+    jar_plan._reset_closure_cache()
+    local r = jar_plan.compute_injected_jars(
+      root,
+      { "packages/modules/Connectivity/Tethering" },
+      FULL,
+      NOOP,
+      { io = fs:io() }
+    )
+    t.raw_eq(r.mode, "closure")
+    local rjar = path.join(root, base .. "/busybox/R.jar")
+    local found = false
+    for _, j in ipairs(r.jars) do
+      if j == rjar then
+        found = true
+      end
+    end
+    t.truthy(found, "resource classes stay available when no implementation was built")
+    t.raw_eq(r.rescued, 0)
+  end)
+
   t.it("prefers the numerically highest apex variant when rescuing (apex10 over apex2)", function()
     local root, fs = make_root({
       app = {
