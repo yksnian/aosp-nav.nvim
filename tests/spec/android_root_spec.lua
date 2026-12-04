@@ -87,10 +87,89 @@ t.describe("detect_aosp_root", function()
     t.raw_eq(r, inner)
   end)
 
+  t.it("prefers a built subtree under a shared .repo root", function()
+    ar._reset_memo()
+    local outer = "/t/multi"
+    local aosp = path.join(outer, "google/aosp")
+    local dirs = {
+      [path.join(outer, ".repo")] = true,
+      [path.join(aosp, "out/soong/.intermediates")] = true,
+    }
+    local r = ar.detect_aosp_root(path.join(aosp, "vendor/link/Foo.java"), function(p)
+      return dirs[p] == true
+    end, function()
+      return false
+    end)
+    t.raw_eq(r, aosp)
+  end)
+
+  t.it("keeps sibling built trees distinct under one .repo root", function()
+    ar._reset_memo()
+    local outer = "/t/siblings"
+    local aosp = path.join(outer, "google/aosp")
+    local qssi = path.join(outer, "soc/qcom/qssi")
+    local dirs = {
+      [path.join(outer, ".repo")] = true,
+      [path.join(aosp, "out/soong/.intermediates")] = true,
+      [path.join(qssi, "out/soong/.intermediates")] = true,
+    }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function()
+      return false
+    end
+    t.raw_eq(ar.detect_aosp_root(path.join(aosp, "frameworks/base/A.java"), is_dir, is_file), aosp)
+    ar._reset_memo()
+    t.raw_eq(ar.detect_aosp_root(path.join(qssi, "packages/B.java"), is_dir, is_file), qssi)
+  end)
+
+  t.it("uses module_bp_java_deps.json as a strong built marker", function()
+    ar._reset_memo()
+    local outer = "/t/indexprobe"
+    local inner = path.join(outer, "google/aosp")
+    local files = { [path.join(inner, ar.INDEX_PROBE)] = true }
+    local r = ar.detect_aosp_root(path.join(inner, "x.java"), function(p)
+      return p == path.join(outer, ".repo")
+    end, function(p)
+      return files[p] == true
+    end)
+    t.raw_eq(r, inner)
+  end)
+
+  t.it("keeps a memoized built subtree on repeated detections", function()
+    ar._reset_memo()
+    local outer = "/t/warm"
+    local inner = path.join(outer, "google/aosp")
+    local dirs = {
+      [path.join(outer, ".repo")] = true,
+      [path.join(inner, "out/soong/.intermediates")] = true,
+    }
+    local is_file = function()
+      return false
+    end
+    t.raw_eq(
+      ar.detect_aosp_root(path.join(inner, "a/A.java"), function(p)
+        return dirs[p] == true
+      end, is_file),
+      inner
+    )
+    local probes = 0
+    local counting = function(p)
+      probes = probes + 1
+      return dirs[p] == true
+    end
+    t.raw_eq(ar.detect_aosp_root(path.join(inner, "b/B.java"), counting, is_file), inner)
+    t.truthy(probes <= 2, "memoized built subtree avoids rescanning")
+  end)
+
   t.it("memoizes positives so repeated probes stop at an ancestor", function()
     local root = "/t/memo"
     ar._reset_memo()
-    local set = { [path.join(root, ".repo")] = true } -- primary signature
+    local set = {
+      [path.join(root, ".repo")] = true, -- primary signature
+      [path.join(root, "out/soong/.intermediates")] = true, -- built subtree
+    }
     local is_dir = function(p)
       return set[p] == true
     end
@@ -105,6 +184,26 @@ t.describe("detect_aosp_root", function()
     local r2 = ar.detect_aosp_root(path.join(root, "a/b/c/e.java"), counting)
     t.raw_eq(r2, root)
     t.truthy(probes <= 3, "memoized ancestors stop the walk early")
+  end)
+
+  t.it("probes built children even when the primary root came from memo", function()
+    local root = "/t/warm"
+    ar._reset_memo()
+    local aosp = path.join(root, "google/aosp")
+    local dirs = {
+      [path.join(root, ".repo")] = true,
+      [path.join(aosp, "out/soong/.intermediates")] = true,
+    }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function()
+      return false
+    end
+    -- First hit from outside the built subtree caches only the primary root.
+    t.raw_eq(ar.detect_aosp_root(path.join(root, "outside.java"), is_dir, is_file), root)
+    -- A later seed under the built child must still discover that child.
+    t.raw_eq(ar.detect_aosp_root(path.join(aosp, "vendor/link/X.java"), is_dir, is_file), aosp)
   end)
 
   t.it("does not let a fallback hit mask a .repo added later in a nested checkout", function()

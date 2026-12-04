@@ -33,14 +33,21 @@ M.PROBES = {
   "out/target/common/obj/JAVA_LIBRARIES", -- make era
 }
 
--- Two independent memos: the primary signature (.repo / envsetup+soong) is
--- STRONGER than the build-output fallback. A nested checkout can gain a
--- .repo after an outer tree was resolved via fallback; one shared memo let
--- the fallback's cached answer short-circuit the primary walk before it saw
--- the new .repo, pinning the seed to the stale outer root. Keeping the
--- caches separate makes each signature authoritative for its own walk.
+-- Strong build-output marker. `module_bp_java_deps.json` is only written by
+-- a configured tree, so it distinguishes a real built checkout from a bare
+-- source directory under a shared .repo root.
+M.INDEX_PROBE = "out/soong/module_bp_java_deps.json"
+
+-- Independent memos: the primary signature (.repo / envsetup+soong) is
+-- STRONGER than both the build-output fallback and the built-subtree hint.
+-- A nested checkout can gain a .repo after an outer tree was resolved via
+-- fallback; one shared memo let the fallback's cached answer short-circuit
+-- the primary walk before it saw the new .repo, pinning the seed to the
+-- stale outer root. Keeping the caches separate makes each signature
+-- authoritative for its own walk.
 local root_memo = {} -- primary hits
 local fallback_memo = {} -- fallback hits (weaker; never consulted by primary)
+local built_memo = {} -- built subtrees (below a primary root; weaker than primary)
 
 ---Optional canonicalizer (set by the nvim layer to fs.realpath): the same
 ---tree reached through a symlink must yield the same root string, otherwise
@@ -69,6 +76,9 @@ function M._reset_memo()
   for k in pairs(fallback_memo) do
     fallback_memo[k] = nil
   end
+  for k in pairs(built_memo) do
+    built_memo[k] = nil
+  end
 end
 
 function M._memo()
@@ -77,6 +87,8 @@ end
 
 -- One upward walk. `hit_at(dir)` decides whether dir is the root; `memo` is
 -- the signature-specific cache (primary and fallback must not share one).
+-- The second return says whether the answer came from the memo; detect()
+-- uses it to avoid repeating the built-subtree probe on a warm cache.
 local function walk(seed, hit_at, memo)
   local p = pathutil.normalize(seed)
   local visited = {}
@@ -86,14 +98,31 @@ local function walk(seed, hit_at, memo)
       for _, d in ipairs(visited) do
         memo[d] = hit
       end
-      return hit
+      return hit, true
     end
     visited[#visited + 1] = p
     if hit_at(p) then
       for _, d in ipairs(visited) do
         memo[d] = p
       end
-      return p
+      return p, false
+    end
+    local parent = pathutil.parent(p)
+    if parent == p then
+      return nil, false
+    end
+    p = parent
+  end
+end
+
+---Memo lookup without any filesystem calls (the warm-path counterpart of
+---walk() for the built-subtree cache).
+local function memo_hit(seed, memo)
+  local p = pathutil.normalize(seed)
+  while true do
+    local hit = memo[p]
+    if hit ~= nil then
+      return hit
     end
     local parent = pathutil.parent(p)
     if parent == p then
@@ -101,6 +130,20 @@ local function walk(seed, hit_at, memo)
     end
     p = parent
   end
+end
+
+---Does this directory look like a built checkout? The index file is the
+---strong signal; the older soong/make probes keep partial trees working.
+local function is_built(p, is_dir, is_file)
+  if is_file ~= nil and is_file(pathutil.join(p, M.INDEX_PROBE)) then
+    return true
+  end
+  for _, probe in ipairs(M.PROBES) do
+    if is_dir(pathutil.join(p, probe)) then
+      return true
+    end
+  end
+  return false
 end
 
 ---seed: absolute file or directory path inside the tree.
@@ -120,8 +163,28 @@ function M.detect_aosp_root(seed, is_dir, is_file)
     return is_file(pathutil.join(p, M.ENVSETUP)) and is_dir(pathutil.join(p, M.SOONG_DIR))
   end
 
-  local r = walk(seed, primary, root_memo)
+  local r, from_memo = walk(seed, primary, root_memo)
   if r ~= nil then
+    -- A shared .repo above several independently built checkouts is too
+    -- coarse: prefer the nearest built subtree BELOW this primary root.
+    -- built_memo is weaker than primary — it is consulted only after the
+    -- primary walk, so a .repo added later inside the tree still wins.
+    local built = nil
+    if from_memo then
+      built = memo_hit(seed, built_memo)
+    end
+    -- A warm primary cache says nothing about the built subtree: the first
+    -- detection may have come from outside any built checkout, leaving
+    -- built_memo empty. Probe on a miss so a later seed under a built child
+    -- still resolves to that child instead of the coarse .repo root.
+    if built == nil then
+      built = walk(seed, function(p)
+        return pathutil.is_within(r, p) and is_built(p, is_dir, is_file)
+      end, built_memo)
+    end
+    if built ~= nil and pathutil.is_within(r, built) then
+      return canonical(built)
+    end
     return canonical(r)
   end
   r = walk(seed, function(p)
