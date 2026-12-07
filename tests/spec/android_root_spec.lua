@@ -325,4 +325,16 @@ t.describe("resolve_root", function()
     end
     t.raw_eq(ar.resolve_root(path.join(aosp, "x/A.java"), other, is_dir), aosp)
   end)
+
+  t.it("exports the built check used for symlink ownership", function()
+    local root = "/t/built-export"
+    local is_dir = function(p)
+      return p == path.join(root, "out/soong/.intermediates")
+    end
+    local is_file = function(p)
+      return p == path.join(root, ar.INDEX_PROBE)
+    end
+    t.truthy(ar.is_built(root, is_dir, is_file))
+    t.falsy(ar.is_built("/t/plain", is_dir, is_file))
+  end)
 end)

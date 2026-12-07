@@ -225,6 +225,14 @@ local function linked_root_for(seed)
     return nil
   end
   local real = fs.realpath(seed)
+  -- A symlink target can be a DIFFERENT, fully built AOSP checkout (e.g. a
+  -- shared frameworks tree). That checkout owns the document: claiming it for
+  -- the linking checkout would key the session to the wrong root while the
+  -- panel/commands — which detect from the file — show the right one.
+  local own = ar.resolve_root(real, nil, fs.is_dir, fs.is_file)
+  if own ~= nil and ar.is_built(own, fs.is_dir, fs.is_file) then
+    return nil
+  end
   local candidates = {}
   local function add(r)
     if r ~= nil and r ~= "" then
@@ -265,21 +273,25 @@ local function root_for(seed)
   return ar.resolve_root(seed, folders[1], fs.is_dir, fs.is_file)
 end
 
----jdt.ls workspace folder for one AOSP root. Normally the root itself; for a
----canonicalized document outside the tree it is the shortest common ancestor
----of the checkout and the linked vendor source. Only lifted (non-root)
----results are cached: an in-tree document must not pin the root forever when
----a linked document is opened later.
-local workspace_cache = {} -- AOSP root -> lifted folder
+---jdt.ls workspace folder for one AOSP root AND document. Normally the root
+---itself; for a canonicalized document outside the tree it is the shortest
+---common ancestor of the checkout and the linked vendor source.
+---
+---The lifted workspace is a property of the DOCUMENT, not of the checkout:
+---two files in the same checkout can need different workspaces (an
+---out-of-tree vendor file needs the ancestor, an in-tree framework file does
+---not). Caching the lift by root alone made the first file's answer win for
+---every later file: after opening a linked source, an in-tree file inherited
+---the lifted workspace, so jdt.ls filed its URI under a project whose
+---sourcePaths/jars were rebased for the vendor tree -> gd returned empty.
+---The link set itself is cached (links_for_root); re-running for_path per
+---document is cheap and keeps root_dir consistent with the live push.
+local workspace_cache = {} -- AOSP root -> lifted folder (diagnostics only)
 local function workspace_root_for(root, seed)
   if root == nil or root == "" then
     return nil
   end
   root = pathutil.normalize(root)
-  local cached = workspace_cache[root]
-  if cached ~= nil then
-    return cached
-  end
   local path = seed
   if path == nil or path == "" then
     local ok, name = pcall(vim.api.nvim_buf_get_name, 0)
@@ -294,12 +306,10 @@ local function workspace_root_for(root, seed)
   end
   -- No document signal means no lift: guessing from all links can pick a
   -- much higher ancestor (e.g. a checkout also has an out-of-tree
-  -- frameworks link) and would unnecessarily move an in-tree file. The
-  -- start-time fragment stays rooted at the AOSP root; the root_dir hook
-  -- and live pushes re-evaluate with the real document URI.
-  if ws ~= root then
-    workspace_cache[root] = ws
-  end
+  -- frameworks link) and would unnecessarily move an in-tree file.
+  -- Record the lift for diagnostics, but NEVER reuse it as the return value:
+  -- the return must be derived from `seed` on every call.
+  workspace_cache[root] = ws ~= root and ws or nil
   jdtls_channel.register_workspace(root, ws)
   return ws
 end
@@ -442,6 +452,7 @@ function M.setup(opts)
     notify = notify,
     status = status,
     workspace_folders = workspace_folders,
+    root_for = root_for,
     workspace_root_for = workspace_root_for,
     effective_folder = effective_folder,
     -- source-only mode derives module source roots from the active file when

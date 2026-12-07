@@ -146,6 +146,13 @@ local function is_built(p, is_dir, is_file)
   return false
 end
 
+---Test/diagnostic hook: does `p` carry real build outputs? Shared by the
+---symlink link resolver so a document that is itself inside a built checkout
+---is never claimed by a different checkout merely through a symlink.
+function M.is_built(p, is_dir, is_file)
+  return is_built(p, is_dir, is_file)
+end
+
 ---seed: absolute file or directory path inside the tree.
 ---is_dir(path) -> bool (sync; injected by the nvim layer)
 ---is_file(path) -> bool (optional; when nil the primary signature is skipped

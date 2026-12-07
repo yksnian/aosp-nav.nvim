@@ -11,6 +11,12 @@ local M = {}
 ---ancestor without out/ does not make the panel disagree with the session
 ---that actually loaded the build index.
 local function root_for(D, seed)
+  -- Prefer the exact resolver used by the FileType/BufEnter triggers (it also
+  -- knows about symlinked vendor trees); keep the plain detection as a
+  -- fallback for test harnesses that do not inject it.
+  if D.root_for then
+    return D.root_for(seed)
+  end
   local cfg = D.cfg()
   if cfg.android_root ~= nil then
     return cfg.android_root

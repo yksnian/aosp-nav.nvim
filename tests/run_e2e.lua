@@ -281,6 +281,84 @@ t.describe("E2E: setup + java session", function()
     aosp_nav.set_opts({ log_level = "debug" })
   end)
 
+  t.it("a built checkout behind a link is not claimed by the linking checkout", function()
+    local ar = require("aosp-nav.android_root")
+    ar._reset_memo()
+    local other = "/tmp/aosp-nav-e2e-other-tree"
+    sh("rm -rf " .. other)
+    mkdirs(other .. "/out/soong/.intermediates")
+    touch(other .. "/out/soong/module_bp_java_deps.json")
+    mkdirs(other .. "/frameworks/opt/net/voip/src/java/android/net/rtp")
+    local file = other .. "/frameworks/opt/net/voip/src/java/android/net/rtp/Audio.java"
+    touch(file)
+    sh(string.format("ln -s %q %q", other .. "/frameworks", AOSP .. "/shared-frameworks-link"))
+    shim._cwd = AOSP
+    t.raw_eq(
+      require("aosp-nav")._root_for(file),
+      other,
+      "the document's own built checkout wins over the linking checkout"
+    )
+    sh("rm -f " .. AOSP .. "/shared-frameworks-link")
+    sh("rm -rf " .. other)
+    ar._reset_memo()
+  end)
+
+  t.it("a lifted linked document must not poison a later in-tree document", function()
+    local fs = require("aosp-nav.infra.fs")
+    local wr = require("aosp-nav.java.workspace_root")
+    local aosp_nav = require("aosp-nav")
+    local outside = "/tmp/aosp-nav-e2e-lift-outside"
+    sh("rm -rf " .. outside)
+    mkdirs(outside .. "/com/example")
+    local linked_file = outside .. "/com/example/Linked.java"
+    touch(linked_file)
+    local in_tree = AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java"
+    local link = AOSP .. "/vendor/link"
+    mkdirs(AOSP .. "/vendor")
+    sh("rm -f " .. link)
+    sh(string.format("ln -s %q %q", outside, link))
+    shim.shim.reset_stat_cache() -- the shim memoizes lstat; a new dir needs a reset
+
+    -- The shim has no fs_lstat/fs_realpath; model the vendor symlink by
+    -- overriding the fs entry points the pure link discovery reads.
+    local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
+    fs.is_symlink = function(p)
+      return p == link or real_is_symlink(p)
+    end
+    fs.realpath = function(p)
+      if p == link then
+        return outside
+      end
+      if p:find(link .. "/", 1, true) == 1 then
+        return outside .. p:sub(#link + 1)
+      end
+      return real_realpath(p)
+    end
+
+    shim._cwd = AOSP
+    aosp_nav._clear_pinned_folders() -- clears the symlink + workspace caches
+    local expected_lift = wr.common_ancestor(AOSP, linked_file)
+    t.raw_eq(
+      aosp_nav._workspace_root_for(AOSP, linked_file),
+      expected_lift,
+      "the linked document lifts to the common ancestor"
+    )
+    -- This is the regression: before the fix the cached lift was returned
+    -- for ANY document of this root, so an in-tree file inherited a
+    -- workspace that does not contain its canonical URI.
+    t.raw_eq(
+      aosp_nav._workspace_root_for(AOSP, in_tree),
+      AOSP,
+      "an in-tree document keeps the checkout root even after a lift"
+    )
+
+    fs.is_symlink, fs.realpath = real_is_symlink, real_realpath
+    sh("rm -f " .. link)
+    sh("rm -rf " .. outside)
+    shim.shim.reset_stat_cache()
+    aosp_nav._clear_pinned_folders()
+  end)
+
   t.it("a disabled session never leaves the statusline on scanning", function()
     local session = require("aosp-nav.session")
     local st = session._state()

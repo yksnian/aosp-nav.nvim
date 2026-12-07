@@ -33,13 +33,16 @@ local function current_root()
   local folders = D.workspace_folders()
   local file = vim.api.nvim_buf_get_name(0)
   if file and file ~= "" then
-    local r = ar.resolve_root(file, folders[1], fs.is_dir, fs.is_file)
+    -- One resolver for commands, panel and session triggers: a built checkout
+    -- reached through a symlink must not be claimed by the linking checkout.
+    local r = D.root_for and D.root_for(file)
+      or ar.resolve_root(file, folders[1], fs.is_dir, fs.is_file)
     if r then
       return r
     end
   end
   for _, f in ipairs(folders) do
-    local r = ar.resolve_root(f, folders[1], fs.is_dir, fs.is_file)
+    local r = D.root_for and D.root_for(f) or ar.resolve_root(f, folders[1], fs.is_dir, fs.is_file)
     if r then
       return r
     end
