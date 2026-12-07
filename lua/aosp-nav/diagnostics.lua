@@ -7,6 +7,18 @@ local fs = require("aosp-nav.infra.fs")
 
 local M = {}
 
+---Same root resolution as the session triggers, so a coarse shared .repo
+---ancestor without out/ does not make the panel disagree with the session
+---that actually loaded the build index.
+local function root_for(D, seed)
+  local cfg = D.cfg()
+  if cfg.android_root ~= nil then
+    return cfg.android_root
+  end
+  local folders = D.workspace_folders()
+  return ar.resolve_root(seed, folders[1], fs.is_dir, fs.is_file)
+end
+
 -- VSCode uses ✓ / ⚠ / - with `→ action:` hints; keep the same reading
 -- order here, but add Java / Kotlin / C++ group headers (the VSCode output
 -- is one flat list, which gets hard to scan on a real AOSP tree).
@@ -119,12 +131,12 @@ function M.collect(D)
   local root, root_source
   local file = vim.api.nvim_buf_get_name(0)
   if file and file ~= "" then
-    root = cfg.android_root or ar.detect_aosp_root(file, fs.is_dir, fs.is_file)
+    root = root_for(D, file)
     root_source = "active editor"
   end
   if root == nil then
     for _, f in ipairs(D.workspace_folders()) do
-      root = cfg.android_root or ar.detect_aosp_root(f, fs.is_dir, fs.is_file)
+      root = root_for(D, f)
       if root then
         root_source = "workspace folder"
         break

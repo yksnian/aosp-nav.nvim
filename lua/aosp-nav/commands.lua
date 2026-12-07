@@ -28,15 +28,18 @@ local function current_root()
   if cfg.android_root then
     return cfg.android_root
   end
+  -- Same cwd fallback as the session triggers and the panel: a coarse
+  -- shared .repo root without out/ must not send :Aosp* to the wrong tree.
+  local folders = D.workspace_folders()
   local file = vim.api.nvim_buf_get_name(0)
   if file and file ~= "" then
-    local r = ar.detect_aosp_root(file, fs.is_dir, fs.is_file)
+    local r = ar.resolve_root(file, folders[1], fs.is_dir, fs.is_file)
     if r then
       return r
     end
   end
-  for _, f in ipairs(D.workspace_folders()) do
-    local r = ar.detect_aosp_root(f, fs.is_dir, fs.is_file)
+  for _, f in ipairs(folders) do
+    local r = ar.resolve_root(f, folders[1], fs.is_dir, fs.is_file)
     if r then
       return r
     end

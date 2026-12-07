@@ -25,6 +25,7 @@ local fs = require("aosp-nav.infra.fs")
 local async = require("aosp-nav.infra.async")
 local client_gate = require("aosp-nav.java.client_gate")
 local jdtls_channel = require("aosp-nav.java.jdtls_channel")
+local workspace_root = require("aosp-nav.java.workspace_root")
 local jvm_lifecycle = require("aosp-nav.java.jvm_lifecycle")
 local hash = require("aosp-nav.infra.hash")
 
@@ -186,13 +187,129 @@ local function get_cfg()
   return cfg
 end
 
+---Root for a seed path. Explicit android_root stays authoritative; otherwise
+---the workspace cwd is handed to resolve_root() so a coarse shared .repo
+---ancestor without out/ falls back to the built tree the editor was opened
+---in. Every session-facing path (FileType/BufEnter/VimEnter, jdt.ls settings
+---and root_dir, the panel) must go through this one helper to keep them on
+---the same root.
+local pinned_folders = {} -- AOSP root -> jdt.ls scope folder (declared here so
+-- the symlink path resolver below can consult already-seen checkouts)
+
+-- Symlink scans are root-level facts; memoize them per nvim session so the
+-- root_dir hook and settings builder never walk a checkout more than once.
+local symlink_links = {} -- AOSP root -> { {link, target}, ... }
+local function links_for_root(root)
+  if root == nil or root == "" then
+    return {}
+  end
+  root = pathutil.normalize(root)
+  if symlink_links[root] == nil then
+    symlink_links[root] = workspace_root.symlinked_dirs(root, fs.io())
+  end
+  return symlink_links[root]
+end
+
+local function clear_symlink_cache()
+  symlink_links = {}
+end
+M._clear_symlink_cache = clear_symlink_cache
+
+---A document whose buffer name has been canonicalized to a path OUTSIDE the
+---checkout can still belong to it through a symlinked vendor directory.
+---Check known checkouts (explicit config, cwd, already pinned roots) before
+---falling back to plain detection; a sibling independent checkout with no
+---matching link is never claimed this way (qssi stays qssi).
+local function linked_root_for(seed)
+  if seed == nil or seed == "" then
+    return nil
+  end
+  local real = fs.realpath(seed)
+  local candidates = {}
+  local function add(r)
+    if r ~= nil and r ~= "" then
+      r = pathutil.normalize(r)
+      if not vim.tbl_contains(candidates, r) then
+        candidates[#candidates + 1] = r
+      end
+    end
+  end
+  local cfg = C.opts
+  if cfg ~= nil and cfg.android_root ~= nil then
+    add(cfg.android_root)
+  end
+  add(workspace_folders()[1])
+  for root in pairs(pinned_folders or {}) do
+    add(root)
+  end
+  for _, root in ipairs(candidates) do
+    for _, link in ipairs(links_for_root(root)) do
+      if pathutil.is_within(link.target, real) then
+        return root
+      end
+    end
+  end
+  return nil
+end
+
+local function root_for(seed)
+  local cfg = get_cfg()
+  if cfg.android_root ~= nil then
+    return cfg.android_root
+  end
+  local linked = linked_root_for(seed)
+  if linked ~= nil then
+    return linked
+  end
+  local folders = workspace_folders()
+  return ar.resolve_root(seed, folders[1], fs.is_dir, fs.is_file)
+end
+
+---jdt.ls workspace folder for one AOSP root. Normally the root itself; for a
+---canonicalized document outside the tree it is the shortest common ancestor
+---of the checkout and the linked vendor source. Only lifted (non-root)
+---results are cached: an in-tree document must not pin the root forever when
+---a linked document is opened later.
+local workspace_cache = {} -- AOSP root -> lifted folder
+local function workspace_root_for(root, seed)
+  if root == nil or root == "" then
+    return nil
+  end
+  root = pathutil.normalize(root)
+  local cached = workspace_cache[root]
+  if cached ~= nil then
+    return cached
+  end
+  local path = seed
+  if path == nil or path == "" then
+    local ok, name = pcall(vim.api.nvim_buf_get_name, 0)
+    if ok then
+      path = name
+    end
+  end
+  local opts = { links = links_for_root(root) }
+  local ws = root
+  if path ~= nil and path ~= "" then
+    ws = workspace_root.for_path(root, path, fs.io(), opts)
+  end
+  -- No document signal means no lift: guessing from all links can pick a
+  -- much higher ancestor (e.g. a checkout also has an out-of-tree
+  -- frameworks link) and would unnecessarily move an in-tree file. The
+  -- start-time fragment stays rooted at the AOSP root; the root_dir hook
+  -- and live pushes re-evaluate with the real document URI.
+  if ws ~= root then
+    workspace_cache[root] = ws
+  end
+  jdtls_channel.register_workspace(root, ws)
+  return ws
+end
+
 -- One jdt.ls per nvim session: resolve the effective scope ONCE, on first
 -- use, and pin it for the whole session. Cross-subtree signals (a buffer in
 -- another git project, `:cd` into a sibling module) are intentionally ignored
 -- -- no prompt, no debounce, no second JVM. This is the nvim counterpart of
 -- VS Code's single workspace folder, chosen at session start and then
 -- immutable; changing it requires an explicit restart.
-local pinned_folders = {}
 local pinned_sources = {} -- root -> where the pinned scope came from (diagnostics)
 
 local function pinned_or_compute(root, compute)
@@ -247,6 +364,9 @@ function M._clear_pinned_folders()
   pinned_folders = {}
   pinned_sources = {}
   last_aosp_file = nil
+  workspace_cache = {}
+  clear_symlink_cache()
+  jdtls_channel._reset_workspaces()
 end
 
 -- The async pre-start guard is shared by startup prewarm and the jdt.ls
@@ -322,6 +442,7 @@ function M.setup(opts)
     notify = notify,
     status = status,
     workspace_folders = workspace_folders,
+    workspace_root_for = workspace_root_for,
     effective_folder = effective_folder,
     -- source-only mode derives module source roots from the active file when
     -- there is no build index; the root window has no other module signal.
@@ -393,7 +514,8 @@ function M.setup(opts)
     if identity == nil or identity.root_dir == nil then
       return
     end
-    local aosp = ar.detect_aosp_root(identity.root_dir, fs.is_dir, fs.is_file) ~= nil
+    local aosp = #jdtls_channel.aosp_roots_for_workspace(identity.root_dir) > 0
+      or ar.detect_aosp_root(identity.root_dir, fs.is_dir, fs.is_file) ~= nil
     client_gate.note({
       root_dir = identity.root_dir,
       kind = aosp and "aosp" or "external",
@@ -494,7 +616,7 @@ function M.setup(opts)
       if file == "" then
         return
       end
-      local root = cfg.android_root or ar.detect_aosp_root(file, fs.is_dir, fs.is_file)
+      local root = root_for(file)
       if root == nil then
         return
       end
@@ -573,7 +695,7 @@ function M.setup(opts)
       if file == "" then
         return
       end
-      local root = cfg.android_root or ar.detect_aosp_root(file, fs.is_dir, fs.is_file)
+      local root = root_for(file)
       if root == nil then
         return
       end
@@ -595,7 +717,7 @@ function M.setup(opts)
         return
       end
       local ft = vim.bo.filetype
-      local root = cfg.android_root or ar.detect_aosp_root(file, fs.is_dir, fs.is_file)
+      local root = root_for(file)
       if root == nil then
         return
       end
@@ -648,7 +770,8 @@ function M.setup(opts)
   -- does not even fork a process. Cache-warm scopes return immediately.
   if C.opts.enabled then
     pcall(function()
-      local root = ar.detect_aosp_root(vim.fn.getcwd(), fs.is_dir, fs.is_file)
+      local cwd = vim.fn.getcwd()
+      local root = cwd ~= "" and root_for(cwd) or nil
       if root ~= nil then
         local deps = guard_attach_deps()
         guard_attach.prewarm(effective_folder(root), deps)
@@ -682,6 +805,11 @@ end
 ---Test hook: the effective config (with transient fields refreshed).
 M._get_cfg = get_cfg
 
+---Test/diagnostics hooks for the two distinct roots: the AOSP checkout
+---(session/cache/jar anchor) and the jdt.ls workspace (possibly lifted).
+M._root_for = root_for
+M._workspace_root_for = workspace_root_for
+
 ---Re-apply options (LazyVim opts handler may call setup again; changing
 ---options triggers a re-run through the AospNavOptionsChanged event).
 function M.set_opts(opts)
@@ -701,14 +829,14 @@ end
 local function current_root()
   local buf = vim and vim.api and vim.api.nvim_buf_get_name(0) or nil
   if type(buf) == "string" and buf ~= "" then
-    local r = ar.detect_aosp_root(buf, fs.is_dir, fs.is_file)
+    local r = root_for(buf)
     if r ~= nil then
       return r
     end
   end
   local cwd = vim and vim.fn.getcwd() or nil
-  if cwd ~= nil then
-    return ar.detect_aosp_root(cwd, fs.is_dir, fs.is_file)
+  if cwd ~= nil and cwd ~= "" then
+    return root_for(cwd)
   end
   return nil
 end
@@ -732,7 +860,12 @@ local function scope_folder_for_path(path)
     root = pathutil.normalize(explicit)
   end
   if root == nil then
-    root = ar.detect_aosp_root(path, fs.is_dir, fs.is_file)
+    -- A symlinked vendor directory of a known checkout wins before plain
+    -- detection (Neovim has already canonicalized `path`). Do NOT use
+    -- root_for() here: an explicit android_root must not claim a file
+    -- outside its tree — that file stays a plain Java project.
+    root = linked_root_for(path)
+      or ar.resolve_root(path, workspace_folders()[1], fs.is_dir, fs.is_file)
   end
   if root == nil then
     return nil
@@ -765,7 +898,8 @@ local function scope_folder_for_path(path)
 end
 
 function M.jdtls_settings(root)
-  local resolved = root ~= nil and ar.detect_aosp_root(root, fs.is_dir, fs.is_file)
+  local resolved = root ~= nil
+      and ar.resolve_root(root, workspace_folders()[1], fs.is_dir, fs.is_file)
     or current_root()
   if resolved == nil then
     return nil
@@ -870,8 +1004,19 @@ function M.jdtls_opts(opts)
     if type(folder) ~= "string" or folder == "" then
       return name
     end
-    local ok, root = pcall(ar.detect_aosp_root, folder, fs.is_dir, fs.is_file)
-    if not ok or root == nil then
+    -- A lifted workspace folder is shared by the common ancestor, but the
+    -- data dir must stay per CHECKOUT: qssi and aosp must never share an
+    -- Eclipse workspace even when both are visible from that ancestor. The
+    -- jdt.ls channel records which AOSP roots may use a lifted folder.
+    local root = jdtls_channel.active_root_for_workspace(folder)
+    if root == nil then
+      local ok, detected = pcall(ar.detect_aosp_root, folder, fs.is_dir, fs.is_file)
+      if not ok then
+        return name
+      end
+      root = detected
+    end
+    if root == nil then
       return name
     end
     return name .. "-" .. hash.djb2(pathutil.normalize(root))
@@ -919,6 +1064,15 @@ function M.jdtls_opts(opts)
     -- if a non-AOSP project was resolved first, it keeps its own root (the
     -- plugin never touches standalone Java projects).
     if folder ~= nil then
+      -- jdt.ls must see a workspace folder that CONTAINS the canonicalized
+      -- document URI. For an out-of-tree symlinked source this is the common
+      -- ancestor; the AOSP root still owns jars/cache/project_name.
+      local aosp_root = root_for(path) or folder
+      local lifted = workspace_root_for(aosp_root, path) or aosp_root
+      -- Keep the pinned SCOPE (subtree window) when no lift is needed; the
+      -- lifted ancestor is only used for canonicalized out-of-tree files.
+      local ws = lifted == aosp_root and folder or lifted
+      local lifted_needed = lifted ~= aosp_root
       -- import.exclusions is START-ONLY: jdt.ls reads it during `initialize`.
       -- A warm scope is a store read, so inject it here. A COLD scope must
       -- never be walked in this hook: it runs synchronously inside FileType
@@ -929,6 +1083,16 @@ function M.jdtls_opts(opts)
       pcall(function()
         local guard = require("aosp-nav.java.eclipse_guard")
         local _, pats = guard.warm_exclusions(C.store, folder)
+        if lifted_needed then
+          -- The lifted ancestor would otherwise be imported as a whole new
+          -- tree (and its importer would suppress the invisible project).
+          if pats == nil then
+            pats = {}
+          end
+          if not vim.tbl_contains(pats, "**/*") then
+            pats[#pats + 1] = "**/*"
+          end
+        end
         if #pats == 0 then
           return
         end
@@ -982,7 +1146,7 @@ function M.jdtls_opts(opts)
       -- reopening the file once the old process is gone.
       local reap_ok = true
       pcall(function()
-        local result = jvm_lifecycle.reap(workspace_dir_for(folder))
+        local result = jvm_lifecycle.reap(workspace_dir_for(ws))
         if result and result.confirmed == false then
           reap_ok = false
         end
@@ -994,7 +1158,7 @@ function M.jdtls_opts(opts)
         )
         return nil
       end
-      return folder
+      return ws
     end
     return base_root(path)
   end

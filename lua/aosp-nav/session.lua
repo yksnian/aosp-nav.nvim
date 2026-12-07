@@ -40,6 +40,7 @@ local selector = require("aosp-nav.core.selector")
 local jar_plan = require("aosp-nav.jar.jar_plan")
 local mi = require("aosp-nav.jar.module_index")
 local source_paths = require("aosp-nav.java.source_paths")
+local workspace_root = require("aosp-nav.java.workspace_root")
 local module_selection = require("aosp-nav.java.module_selection")
 local jdtls_channel = require("aosp-nav.java.jdtls_channel")
 local client_gate = require("aosp-nav.java.client_gate")
@@ -383,6 +384,69 @@ local function autobuild_off_for(root, folder, source_paths_count)
 end
 M._autobuild_off_for = autobuild_off_for
 M.autobuild_decision = autobuild_decision
+
+local function list_contains(list, value)
+  for _, v in ipairs(list or {}) do
+    if v == value then
+      return true
+    end
+  end
+  return false
+end
+
+---Adapt the start fragment and the live source set when the jdt.ls client
+---root has been lifted to a common ancestor (an out-of-tree symlinked vendor
+---directory). The AOSP root still owns jars/session/cache; only the LSP
+---project layout changes. Called from BOTH settings construction sites so
+---the start fragment and the live push stay byte-for-byte compatible.
+---@return table|nil source_paths paths relative to the jdt.ls client root
+---@return table import_exclusions
+local function workspace_adjust(root, folder, sp, io_)
+  local cfg = S.deps.cfg()
+  local exclusions = {}
+  for _, p in ipairs(cfg._guard_exclusions or {}) do
+    if not list_contains(exclusions, p) then
+      exclusions[#exclusions + 1] = p
+    end
+  end
+  local rel = sp and sp.rel_paths or nil
+  if folder == nil or folder == "" then
+    return rel, exclusions
+  end
+  local ok, ws = pcall(function()
+    return S.deps.workspace_root_for and S.deps.workspace_root_for(root) or nil
+  end)
+  if not ok or ws == nil then
+    ws = nil
+  end
+  ws = ws and pathutil.normalize(ws) or nil
+  if ws == nil or ws == pathutil.normalize(root) then
+    return rel, exclusions
+  end
+  jdtls_channel.register_workspace(root, ws)
+  -- jdt.ls resolves sourcePaths against ITS root, no longer the AOSP scope.
+  rel = workspace_root.rebase_source_paths(rel, folder, ws) or {}
+  -- The linked directory itself also needs a source root: otherwise gd works
+  -- for the open file (its URI is inside the workspace) but not for sibling
+  -- classes in the same vendor tree.
+  for _, link in ipairs(workspace_root.linked_source_paths(root, ws, io_)) do
+    if not list_contains(rel, link.rel) then
+      rel[#rel + 1] = link.rel
+    end
+    if sp then
+      sp.abs_paths = sp.abs_paths or {}
+      if not list_contains(sp.abs_paths, link.abs) then
+        sp.abs_paths[#sp.abs_paths + 1] = link.abs
+      end
+    end
+  end
+  -- Prevent the lifted ancestor from being imported as a whole new tree
+  -- (the real AOSP checkout is far too big for jdt.ls to index on its own).
+  if not list_contains(exclusions, "**/*") then
+    exclusions[#exclusions + 1] = "**/*"
+  end
+  return rel, exclusions
+end
 
 -- -------------------------------------------------- jdt.ls apply path --
 -- Shared by the scan (client up / deferred attach) and the warm-restart
@@ -960,7 +1024,7 @@ register_attach_reapply = function()
         settled(root, sess)
         and sess.jars
         and not (sess.applied_clients and sess.applied_clients[client.id])
-        and pathutil.is_within(root, dir)
+        and jdtls_channel.root_matches_client(root, dir)
       then
         log("[aosp-nav] jdt.ls attached again; re-applying the live push for " .. root)
         local ok, err = pcall(apply_to_client, root, sess, client)
@@ -1102,12 +1166,13 @@ function M.cached_java_settings(root)
   -- Start-only: large scopes and >100 injected sourcePaths disable autobuild;
   -- jar count is not a cost signal (see autobuild_decision).
   local autobuild_off = autobuild_off_for(root, folder, sp and #sp.rel_paths or 0)
+  local rel_paths, import_exclusions = workspace_adjust(root, folder, sp, io_)
 
   return jdtls_channel.build_settings(root, {
     jars = plan_jars,
-    source_paths = sp and sp.rel_paths or nil,
+    source_paths = rel_paths,
   }, {
-    import_exclusions = cfg._guard_exclusions or {},
+    import_exclusions = import_exclusions,
     autobuild_off = autobuild_off,
   })
 end
@@ -1445,14 +1510,14 @@ function M._scan_root(root)
   if deps.status and window_folder then
     deps.status.set_scope(root, window_folder)
   end
-  -- start fragment (opts hook / next jdt.ls start): may carry the
-  -- folder-relative sourcePaths — jdt.ls reads them when the invisible
-  -- project is CREATED (and rejects absolute entries)
+  -- start fragment (opts hook / next jdt.ls start): sourcePaths are relative
+  -- to the jdt.ls client root (a lifted ancestor in the symlink case)
+  local rel_paths, import_exclusions = workspace_adjust(root, window_folder, sp, io_)
   sess.settings_fragment = jdtls_channel.build_settings(root, {
     jars = jars,
-    source_paths = sp and sp.rel_paths or nil,
+    source_paths = rel_paths,
   }, {
-    import_exclusions = cfg._guard_exclusions or {},
+    import_exclusions = import_exclusions,
     autobuild_off = autobuild_off,
   })
   -- No automatic project recreate here. The start fragment is used by the

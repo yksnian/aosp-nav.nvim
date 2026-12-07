@@ -41,6 +41,16 @@ function M.is_file(p)
   return st ~= nil and st.type == "file"
 end
 
+---True when the directory entry itself is a symlink (lstat, never follows).
+---Needed to find vendor trees linked out of an AOSP checkout without
+---walking through them.
+function M.is_symlink(p)
+  local ok, st = pcall(function()
+    return uv().fs_lstat(p)
+  end)
+  return ok and st ~= nil and st.type == "link"
+end
+
 ---Canonicalize a path (resolves symlinks). Same tree reached through two
 ---paths must produce one session key / one cache bucket. Returns the input
 ---when the path does not exist (yet) or the platform has no realpath.
@@ -184,6 +194,8 @@ function M.io()
     list_dir = M.list_dir,
     is_file = M.is_file,
     is_dir = M.is_dir,
+    is_symlink = M.is_symlink,
+    realpath = M.realpath,
     is_executable = M.is_executable,
   }
 end

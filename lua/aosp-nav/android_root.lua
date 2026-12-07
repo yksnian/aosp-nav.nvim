@@ -198,4 +198,35 @@ function M.detect_aosp_root(seed, is_dir, is_file)
   return canonical(r)
 end
 
+---Root a session should actually use for `seed`, with `cwd` (the workspace
+---folder) as a built-tree fallback.
+---
+---A shared .repo can name a coarse ancestor that has no out/ of its own while
+---the build outputs live in a built child (e.g. android17/.repo with the
+---configured tree at google/aosp). detect_aosp_root() then returns that
+---ancestor, and every consumer joining `root .. /out/soong/...` silently
+---degrades to source-only. When the seed's root has no build outputs, prefer
+---a built root detected from the workspace cwd.
+---
+---A seed root that IS built always wins: opening a sibling checkout (qssi)
+---from an aosp cwd must stay on the sibling, not the cwd's tree. A seed
+---outside any AOSP tree stays outside — cwd is only a fallback, never a way
+---to claim an unrelated Java project.
+function M.resolve_root(seed, cwd, is_dir, is_file)
+  local r_seed = M.detect_aosp_root(seed, is_dir, is_file)
+  if r_seed == nil then
+    return nil
+  end
+  if is_built(r_seed, is_dir, is_file) then
+    return r_seed
+  end
+  if cwd ~= nil and cwd ~= "" then
+    local r_cwd = M.detect_aosp_root(cwd, is_dir, is_file)
+    if r_cwd ~= nil and is_built(r_cwd, is_dir, is_file) then
+      return r_cwd
+    end
+  end
+  return r_seed
+end
+
 return M

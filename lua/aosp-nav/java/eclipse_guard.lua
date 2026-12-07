@@ -731,7 +731,7 @@ function M.clean_workspace(roots, log)
     local dir = c.config and c.config.root_dir
     local under = false
     for _, r in ipairs(roots or {}) do
-      if dir and pathutil.is_within(r, dir) then
+      if dir and require("aosp-nav.java.jdtls_channel").root_matches_client(r, dir) then
         under = true
         break
       end

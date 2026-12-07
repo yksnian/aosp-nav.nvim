@@ -239,3 +239,90 @@ t.describe("detect_aosp_root", function()
     t.raw_eq(ar.detect_aosp_root("/t/later/a.java", is_dir), "/t/later")
   end)
 end)
+
+t.describe("resolve_root", function()
+  t.it("uses the cwd's built tree when the seed root has no out", function()
+    ar._reset_memo()
+    local outer = "/t/fallback"
+    local aosp = path.join(outer, "google/aosp")
+    local dirs = {
+      [path.join(outer, ".repo")] = true,
+      [path.join(aosp, "out/soong/.intermediates")] = true,
+    }
+    local files = { [path.join(aosp, ar.INDEX_PROBE)] = true }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function(p)
+      return files[p] == true
+    end
+    -- A link-aliased seed resolves only to the coarse shared .repo root.
+    local seed = path.join(outer, "vendor/link/X.java")
+    t.raw_eq(ar.detect_aosp_root(seed, is_dir, is_file), outer)
+    t.raw_eq(ar.resolve_root(seed, aosp, is_dir, is_file), aosp)
+  end)
+
+  t.it("keeps a built seed root over the cwd's built tree", function()
+    ar._reset_memo()
+    local outer = "/t/siblings"
+    local aosp = path.join(outer, "google/aosp")
+    local qssi = path.join(outer, "soc/qssi")
+    local dirs = {
+      [path.join(outer, ".repo")] = true,
+      [path.join(aosp, "out/soong/.intermediates")] = true,
+      [path.join(qssi, "out/soong/.intermediates")] = true,
+    }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function()
+      return false
+    end
+    t.raw_eq(ar.resolve_root(path.join(qssi, "packages/B.java"), aosp, is_dir, is_file), qssi)
+  end)
+
+  t.it("falls back to the seed root when neither tree is built", function()
+    ar._reset_memo()
+    local outer = "/t/unbuilt"
+    local dirs = { [path.join(outer, ".repo")] = true }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function()
+      return false
+    end
+    t.raw_eq(
+      ar.resolve_root(
+        path.join(outer, "a/X.java"),
+        path.join(outer, "google/aosp"),
+        is_dir,
+        is_file
+      ),
+      outer
+    )
+  end)
+
+  t.it("leaves a seed outside any tree outside", function()
+    ar._reset_memo()
+    local aosp = "/t/only"
+    local dirs = { [path.join(aosp, "out/soong/.intermediates")] = true }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    t.raw_eq(ar.resolve_root("/home/u/notes/X.java", aosp, is_dir), nil)
+  end)
+
+  t.it("keeps a seed root built via the output probes", function()
+    ar._reset_memo()
+    local aosp = "/t/probes"
+    local other = "/t/other"
+    local dirs = {
+      [path.join(aosp, "out/soong/.intermediates")] = true,
+      [path.join(other, "out/soong/.intermediates")] = true,
+    }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    t.raw_eq(ar.resolve_root(path.join(aosp, "x/A.java"), other, is_dir), aosp)
+  end)
+end)

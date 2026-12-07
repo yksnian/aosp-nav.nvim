@@ -39,6 +39,7 @@ local specs = {
   "spec.peel_excludes_spec",
   "spec.guard_state_spec",
   "spec.android_root_spec",
+  "spec.workspace_root_spec",
   "spec.scope_spec",
   "spec.module_selection_spec",
   "spec.jdtls_sync_spec",
