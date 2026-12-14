@@ -359,6 +359,48 @@ t.describe("E2E: setup + java session", function()
     aosp_nav._clear_pinned_folders()
   end)
 
+  t.it("an in-tree document never walks the checkout symlinks", function()
+    local wr = require("aosp-nav.java.workspace_root")
+    local aosp_nav = require("aosp-nav")
+    local in_tree = AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java"
+    local real_walk = wr.symlinked_dirs
+    local walks = 0
+    wr.symlinked_dirs = function(...)
+      walks = walks + 1
+      return real_walk(...)
+    end
+    shim._cwd = AOSP
+    aosp_nav._clear_pinned_folders()
+    t.raw_eq(
+      aosp_nav._workspace_root_for(AOSP, in_tree),
+      AOSP,
+      "an in-tree document keeps the checkout root"
+    )
+    t.raw_eq(walks, 0, "an in-tree document must not trigger a symlink walk")
+    wr.symlinked_dirs = real_walk
+    aosp_nav._clear_pinned_folders()
+  end)
+
+  t.it("symlink prewarm is scheduled once per root and warms the cache", function()
+    local wr = require("aosp-nav.java.workspace_root")
+    local aosp_nav = require("aosp-nav")
+    local real_walk = wr.symlinked_dirs
+    local walks = 0
+    wr.symlinked_dirs = function(...)
+      walks = walks + 1
+      return real_walk(...)
+    end
+    aosp_nav._clear_pinned_folders()
+    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), true, "first prewarm is scheduled")
+    -- schedule() is synchronous in the harness: the walk ran once and the
+    -- result is cached, so a second request is a no-op.
+    t.raw_eq(walks, 1, "prewarm walks the checkout exactly once")
+    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), false, "a warm root is not rescheduled")
+    t.raw_eq(walks, 1, "a repeated prewarm does not walk again")
+    wr.symlinked_dirs = real_walk
+    aosp_nav._clear_pinned_folders()
+  end)
+
   t.it("a disabled session never leaves the statusline on scanning", function()
     local session = require("aosp-nav.session")
     local st = session._state()

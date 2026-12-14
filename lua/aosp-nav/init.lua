@@ -199,6 +199,7 @@ local pinned_folders = {} -- AOSP root -> jdt.ls scope folder (declared here so
 -- Symlink scans are root-level facts; memoize them per nvim session so the
 -- root_dir hook and settings builder never walk a checkout more than once.
 local symlink_links = {} -- AOSP root -> { {link, target}, ... }
+local prewarmed_roots = {} -- AOSP root -> true (prewarm already scheduled)
 local function links_for_root(root)
   if root == nil or root == "" then
     return {}
@@ -210,8 +211,31 @@ local function links_for_root(root)
   return symlink_links[root]
 end
 
+---Warm a checkout's out-of-tree symlink map in an idle tick. The shallow
+---checkout walk is the single largest cold-open cost (~1.4 s measured on a
+---big tree); its result is memoized per process by links_for_root, so once
+---warm every later lookup is free. Called at startup when the cwd is already
+---inside AOSP, and again on the first root resolution when nvim started
+---outside the tree. Never blocks the caller and never scans a non-AOSP path.
+local function schedule_symlink_prewarm(root)
+  if root == nil or root == "" then
+    return false
+  end
+  root = pathutil.normalize(root)
+  if symlink_links[root] ~= nil or prewarmed_roots[root] then
+    return false
+  end
+  prewarmed_roots[root] = true
+  vim.schedule(function()
+    pcall(links_for_root, root)
+  end)
+  return true
+end
+M._schedule_symlink_prewarm = schedule_symlink_prewarm
+
 local function clear_symlink_cache()
   symlink_links = {}
+  prewarmed_roots = {}
 end
 M._clear_symlink_cache = clear_symlink_cache
 
@@ -299,10 +323,21 @@ local function workspace_root_for(root, seed)
       path = name
     end
   end
-  local opts = { links = links_for_root(root) }
   local ws = root
   if path ~= nil and path ~= "" then
-    ws = workspace_root.for_path(root, path, fs.io(), opts)
+    -- A document whose canonical path is already inside the checkout cannot
+    -- need a lift: for_path() short-circuits on is_within(root, realpath)
+    -- before ever consulting the symlink set. Detect that here so the common
+    -- in-tree case never pays the ~1.4 s shallow checkout walk just to
+    -- discover there is nothing to lift. Out-of-tree documents still go
+    -- through for_path() with the (cached) link set.
+    local real = fs.realpath(path)
+    if real ~= nil and pathutil.is_within(root, pathutil.normalize(real)) then
+      ws = root
+    else
+      local opts = { links = links_for_root(root) }
+      ws = workspace_root.for_path(root, path, fs.io(), opts)
+    end
   end
   -- No document signal means no lift: guessing from all links can pick a
   -- much higher ancestor (e.g. a checkout also has an out-of-tree
@@ -632,6 +667,10 @@ function M.setup(opts)
         return
       end
       last_aosp_file = file
+      -- nvim may have started outside the tree (no startup prewarm). Warm the
+      -- symlink map now that an AOSP root is known, so a later linked source
+      -- does not pay the cold checkout walk. Idle-ticked and idempotent.
+      schedule_symlink_prewarm(root)
       -- scope-aware run: re-plans when the effective folder changed
       session.run_for_scoped(root, effective_folder(root))
       -- A source-only scan deliberately skips the ktlsp download so a Java
@@ -711,6 +750,7 @@ function M.setup(opts)
         return
       end
       last_aosp_file = file
+      schedule_symlink_prewarm(root)
       session.run_for_scoped(root, effective_folder(root))
     end,
   })
@@ -734,6 +774,7 @@ function M.setup(opts)
       end
       if ft == "java" or ft == "kotlin" then
         last_aosp_file = file
+        schedule_symlink_prewarm(root)
         session.run_for_scoped(root, effective_folder(root))
         -- A Kotlin buffer restored at startup needs the same deferred ktlsp
         -- bootstrap as the FileType hook (which may not have fired yet).
@@ -793,6 +834,11 @@ function M.setup(opts)
         -- first buffer-open is a process-cache hit. Non-AOSP cwds skip this
         -- entirely; a missing index is a no-op.
         guard_attach.prewarm_index(root, deps)
+        -- Same trick for the checkout's out-of-tree symlink map: the shallow
+        -- walk costs ~1.4 s cold and used to land synchronously on the first
+        -- linked source. Warm it in an idle tick so an out-of-tree document
+        -- opened later finds the cache already populated.
+        schedule_symlink_prewarm(root)
       end
     end)
   end
