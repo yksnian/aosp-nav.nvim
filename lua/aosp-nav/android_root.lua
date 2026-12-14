@@ -153,6 +153,66 @@ function M.is_built(p, is_dir, is_file)
   return is_built(p, is_dir, is_file)
 end
 
+-- Subtrees that never host a checkout and must not be descended into.
+local SUBTREE_SKIP = { [".repo"] = true, [".git"] = true, out = true, node_modules = true }
+
+---Built checkouts somewhere below a coarse ancestor. A shared repo root can
+---host several independent built trees that are SIBLINGS of a vendor source
+---directory. A document reached through a symlink into that vendor dir has
+---none of those trees in its own ancestor chain, so the normal root walk only
+---sees the coarse (unbuilt) ancestor. Enumerating them lets the caller find
+---the one checkout whose symlink points back at the document.
+---Walks only a few levels, never follows symlinks (is_dir does), and skips
+---build/VC directories. All IO is injected so tests drive it with a fake tree.
+---@param root string coarse ancestor to search below
+---@param io_ table { is_dir, is_file, list_dir, is_symlink }
+---@param max_depth number|nil levels to descend (default 3)
+---@return string[] built directories
+function M.built_subtrees(root, io_, max_depth)
+  local found = {}
+  if root == nil or root == "" or io_ == nil or io_.list_dir == nil then
+    return found
+  end
+  max_depth = max_depth or 3
+  local is_dir = io_.is_dir or function()
+    return false
+  end
+  local is_file = io_.is_file or function()
+    return false
+  end
+  local is_symlink = io_.is_symlink or function()
+    return false
+  end
+  local seen = {}
+  local function walk(dir, depth)
+    if depth > max_depth then
+      return
+    end
+    local names = io_.list_dir(dir)
+    if names == nil then
+      return
+    end
+    table.sort(names)
+    for _, name in ipairs(names) do
+      if not SUBTREE_SKIP[name] then
+        local p = pathutil.join(dir, name)
+        if not is_symlink(p) and is_dir(p) then
+          if is_built(p, is_dir, is_file) then
+            if not seen[p] then
+              seen[p] = true
+              found[#found + 1] = p
+            end
+          else
+            walk(p, depth + 1)
+          end
+        end
+      end
+    end
+  end
+  walk(pathutil.normalize(root), 0)
+  return found
+end
+
 ---seed: absolute file or directory path inside the tree.
 ---is_dir(path) -> bool (sync; injected by the nvim layer)
 ---is_file(path) -> bool (optional; when nil the primary signature is skipped

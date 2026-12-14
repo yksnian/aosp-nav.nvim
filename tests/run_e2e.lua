@@ -303,6 +303,125 @@ t.describe("E2E: setup + java session", function()
     ar._reset_memo()
   end)
 
+  t.it("a source-only alias with only child links still resolves to the built checkout", function()
+    local fs = require("aosp-nav.infra.fs")
+    local ar = require("aosp-nav.android_root")
+    local aosp_nav = require("aosp-nav")
+    -- Models the reported layout: a real (unbuilt) repo dir whose `build` and
+    -- `frameworks` are own symlinks into a fully built checkout that is NOT an
+    -- ancestor of the alias. Opening a file through the alias keeps the seed
+    -- on the alias path; only realpath reveals the owning built checkout.
+    local root = "/tmp/aosp-nav-e2e-alias-source"
+    local alias = root .. "/repo/vendor/device"
+    local built = root .. "/work/device"
+    sh("rm -rf " .. root)
+    mkdirs(root .. "/.repo")
+    mkdirs(alias)
+    mkdirs(built .. "/build/soong")
+    touch(built .. "/build/envsetup.sh")
+    mkdirs(built .. "/out/soong")
+    touch(built .. "/out/soong/module_bp_java_deps.json")
+    mkdirs(built .. "/frameworks/base/core/java/com/example")
+    local file = built .. "/frameworks/base/core/java/com/example/Service.java"
+    touch(file)
+    sh(string.format("ln -s %q %q", built .. "/build", alias .. "/build"))
+    sh(string.format("ln -s %q %q", built .. "/frameworks", alias .. "/frameworks"))
+    shim.shim.reset_stat_cache()
+
+    local build_link, fw_link = alias .. "/build", alias .. "/frameworks"
+    local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
+    fs.is_symlink = function(p)
+      return p == build_link or p == fw_link or real_is_symlink(p)
+    end
+    fs.realpath = function(p)
+      if p == build_link then
+        return built .. "/build"
+      end
+      if p == fw_link then
+        return built .. "/frameworks"
+      end
+      if p:find(fw_link .. "/", 1, true) == 1 then
+        return built .. "/frameworks" .. p:sub(#fw_link + 1)
+      end
+      return real_realpath(p)
+    end
+
+    shim._cwd = alias -- editor opened in the source-only alias, not the built tree
+    local seed = fw_link .. "/base/core/java/com/example/Service.java"
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+    t.raw_eq(
+      aosp_nav._root_for(seed),
+      built,
+      "the built checkout behind the child links owns the document"
+    )
+    t.truthy(
+      ar.is_built(aosp_nav._root_for(seed), fs.is_dir, fs.is_file),
+      "the resolved root carries real build outputs"
+    )
+
+    fs.is_symlink, fs.realpath = real_is_symlink, real_realpath
+    sh("rm -rf " .. root)
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+  end)
+
+  t.it("a vendor doc opened from its real path claims the built sibling checkout", function()
+    local fs = require("aosp-nav.infra.fs")
+    local ar = require("aosp-nav.android_root")
+    local aosp_nav = require("aosp-nav")
+    local coarse = "/tmp/aosp-nav-e2e-coarse-root"
+    local built = coarse .. "/built-tree"
+    local vendor = coarse .. "/vendor/real"
+    local link = built .. "/vendor/link"
+    sh("rm -rf " .. coarse)
+    mkdirs(coarse .. "/.repo")
+    mkdirs(built .. "/out/soong")
+    touch(built .. "/out/soong/module_bp_java_deps.json")
+    mkdirs(built .. "/vendor")
+    mkdirs(vendor .. "/com/example")
+    local file = vendor .. "/com/example/Vendor.java"
+    touch(file)
+    sh(string.format("ln -s %q %q", vendor, link))
+    shim.shim.reset_stat_cache()
+
+    -- The shim has no fs_lstat/fs_realpath; model the vendor symlink the way
+    -- the link discovery sees it.
+    local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
+    fs.is_symlink = function(p)
+      return p == link or real_is_symlink(p)
+    end
+    fs.realpath = function(p)
+      if p == link then
+        return vendor
+      end
+      if p:find(link .. "/", 1, true) == 1 then
+        return vendor .. p:sub(#link + 1)
+      end
+      return real_realpath(p)
+    end
+
+    shim._cwd = vendor -- nvim started inside the real vendor dir
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+    t.raw_eq(
+      aosp_nav._root_for(file),
+      built,
+      "the built sibling behind the vendor link owns the document"
+    )
+    t.truthy(
+      ar.is_built(aosp_nav._root_for(file), fs.is_dir, fs.is_file),
+      "the resolved root carries build outputs"
+    )
+
+    fs.is_symlink, fs.realpath = real_is_symlink, real_realpath
+    sh("rm -rf " .. coarse)
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+  end)
+
   t.it("a lifted linked document must not poison a later in-tree document", function()
     local fs = require("aosp-nav.infra.fs")
     local wr = require("aosp-nav.java.workspace_root")

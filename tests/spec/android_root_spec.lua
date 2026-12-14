@@ -338,3 +338,83 @@ t.describe("resolve_root", function()
     t.falsy(ar.is_built("/t/plain", is_dir, is_file))
   end)
 end)
+
+t.describe("built_subtrees", function()
+  local function fake_io(entries, dirs, symlinks)
+    return {
+      list_dir = function(p)
+        return entries[p]
+      end,
+      is_dir = function(p)
+        return dirs[p] == true
+      end,
+      is_file = function()
+        return false
+      end,
+      is_symlink = function(p)
+        return symlinks[p] == true
+      end,
+    }
+  end
+
+  t.it("finds built checkouts several levels below a coarse root", function()
+    local root = "/t/coarse"
+    local built_a = path.join(root, "one/tree")
+    local built_b = path.join(root, "two/deep/tree")
+    local entries = {
+      [root] = { "one", "two", ".repo", "out" },
+      [path.join(root, "one")] = { "tree" },
+      [path.join(root, "two")] = { "deep" },
+      [path.join(root, "two/deep")] = { "tree" },
+    }
+    local dirs = {
+      [path.join(root, "one")] = true,
+      [built_a] = true,
+      [path.join(root, "two")] = true,
+      [path.join(root, "two/deep")] = true,
+      [built_b] = true,
+      [path.join(built_a, "out/soong/.intermediates")] = true,
+      [path.join(built_b, "out/soong/.intermediates")] = true,
+    }
+    local got = ar.built_subtrees(root, fake_io(entries, dirs, {}), 3)
+    t.raw_eq(#got, 2)
+    t.raw_eq(got[1], built_a)
+    t.raw_eq(got[2], built_b)
+  end)
+
+  t.it("never follows a symlink directory and skips build/VC dirs", function()
+    local root = "/t/coarse2"
+    local link = path.join(root, "vendor/link")
+    local entries = {
+      [root] = { "vendor", ".repo", "out" },
+      [path.join(root, "vendor")] = { "link" },
+    }
+    local dirs = {
+      [path.join(root, "vendor")] = true,
+      [link] = true, -- is_dir follows the link; is_symlink must win
+      [path.join(link, "out/soong/.intermediates")] = true, -- would look built
+    }
+    local got = ar.built_subtrees(root, fake_io(entries, dirs, { [link] = true }), 3)
+    t.raw_eq(#got, 0, "a symlink target is not treated as a built subtree")
+  end)
+
+  t.it("respects max_depth", function()
+    local root = "/t/coarse3"
+    local deep = path.join(root, "a/b/c/d")
+    local entries = {
+      [root] = { "a" },
+      [path.join(root, "a")] = { "b" },
+      [path.join(root, "a/b")] = { "c" },
+      [path.join(root, "a/b/c")] = { "d" },
+    }
+    local dirs = {
+      [path.join(root, "a")] = true,
+      [path.join(root, "a/b")] = true,
+      [path.join(root, "a/b/c")] = true,
+      [deep] = true,
+      [path.join(deep, "out/soong/.intermediates")] = true,
+    }
+    t.raw_eq(#ar.built_subtrees(root, fake_io(entries, dirs, {}), 2), 0)
+    t.raw_eq(#ar.built_subtrees(root, fake_io(entries, dirs, {}), 4), 1)
+  end)
+end)

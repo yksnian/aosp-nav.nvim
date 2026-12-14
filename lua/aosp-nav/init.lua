@@ -200,6 +200,17 @@ local pinned_folders = {} -- AOSP root -> jdt.ls scope folder (declared here so
 -- root_dir hook and settings builder never walk a checkout more than once.
 local symlink_links = {} -- AOSP root -> { {link, target}, ... }
 local prewarmed_roots = {} -- AOSP root -> true (prewarm already scheduled)
+local built_subtrees_cache = {} -- coarse root -> built checkouts below it
+local function built_subtrees_for(root)
+  if root == nil or root == "" then
+    return {}
+  end
+  root = pathutil.normalize(root)
+  if built_subtrees_cache[root] == nil then
+    built_subtrees_cache[root] = ar.built_subtrees(root, fs.io(), 3)
+  end
+  return built_subtrees_cache[root]
+end
 local function links_for_root(root)
   if root == nil or root == "" then
     return {}
@@ -236,6 +247,7 @@ M._schedule_symlink_prewarm = schedule_symlink_prewarm
 local function clear_symlink_cache()
   symlink_links = {}
   prewarmed_roots = {}
+  built_subtrees_cache = {}
 end
 M._clear_symlink_cache = clear_symlink_cache
 
@@ -251,11 +263,17 @@ local function linked_root_for(seed)
   local real = fs.realpath(seed)
   -- A symlink target can be a DIFFERENT, fully built AOSP checkout (e.g. a
   -- shared frameworks tree). That checkout owns the document: claiming it for
-  -- the linking checkout would key the session to the wrong root while the
-  -- panel/commands — which detect from the file — show the right one.
+  -- the linking checkout would key the session to the wrong root.
   local own = ar.resolve_root(real, nil, fs.is_dir, fs.is_file)
   if own ~= nil and ar.is_built(own, fs.is_dir, fs.is_file) then
-    return nil
+    -- The real path already roots in a built checkout, so it wins outright.
+    -- Returning nil here would defer to plain detection from the seed, and a
+    -- seed that still names the alias (Neovim does not always canonicalize the
+    -- buffer name) resolves to a source-only alias directory — whose own
+    -- `build` symlink satisfies the AOSP signature but has no out/. That
+    -- strands the session on a source-only root while the panel/commands —
+    -- which go through this helper — report no build outputs.
+    return own
   end
   local candidates = {}
   local function add(r)
@@ -273,6 +291,16 @@ local function linked_root_for(seed)
   add(workspace_folders()[1])
   for root in pairs(pinned_folders or {}) do
     add(root)
+  end
+  -- `own` can be a coarse shared .repo ancestor with no out/ of its own:
+  -- the built checkout is a SIBLING below it, reached only through a link.
+  -- Its symlink map is how the document is claimed, so it must be a
+  -- candidate too. built_subtrees walks only a few levels, never follows
+  -- links, and is memoized; a sibling with no matching link is not claimed.
+  if own ~= nil then
+    for _, sub in ipairs(built_subtrees_for(own)) do
+      add(sub)
+    end
   end
   for _, root in ipairs(candidates) do
     for _, link in ipairs(links_for_root(root)) do
