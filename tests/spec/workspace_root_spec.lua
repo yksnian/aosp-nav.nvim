@@ -61,6 +61,37 @@ t.describe("workspace_root: symlink discovery", function()
     t.raw_eq(links[1].link, AOSP .. "/vendor/link")
     t.raw_eq(links[1].target, OUTSIDE)
   end)
+
+  t.it("the sliced walker yields the same links regardless of slice size", function()
+    local io_ = fake_io({
+      { link = AOSP .. "/vendor/link", target = OUTSIDE },
+      { link = AOSP .. "/frameworks/base", target = "/elsewhere/base" },
+      { link = AOSP .. "/out", target = "/other/out" }, -- skipped by name
+    })
+    local expected = wr.symlinked_dirs(AOSP, io_)
+    for _, budget in ipairs({ 1, 2, 3, 7, 64 }) do
+      local step, result = wr.symlink_walker(AOSP, io_)
+      local turns = 0
+      while not step(budget) do
+        turns = turns + 1
+        t.truthy(turns < 1000, "the walker terminates")
+      end
+      local got = result()
+      t.raw_eq(#got, #expected, "slice " .. budget .. " finds the same link count")
+      for i = 1, #expected do
+        t.raw_eq(got[i].link, expected[i].link, "slice " .. budget .. " keeps discovery order")
+        t.raw_eq(got[i].target, expected[i].target, "slice " .. budget .. " keeps the target")
+      end
+    end
+  end)
+
+  t.it("the walker does no work until step() is called", function()
+    local io_ = fake_io({ { link = AOSP .. "/vendor/link", target = OUTSIDE } })
+    local step, result = wr.symlink_walker(AOSP, io_)
+    t.raw_eq(#result(), 0, "creating the walker has not walked anything")
+    local done = step(1)
+    t.raw_eq(done, false, "one entry per turn does not finish a multi-entry root")
+  end)
 end)
 
 t.describe("workspace_root: document routing", function()

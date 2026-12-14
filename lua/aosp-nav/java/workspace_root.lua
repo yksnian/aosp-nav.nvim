@@ -59,53 +59,90 @@ function M.common_ancestor(a, b)
   return "/" .. table.concat(pa, "/", 1, n)
 end
 
----Shallow scan for symlinked directories below `root` whose real target is
----outside `root`. Links are never followed during the walk (a whole AOSP
----tree would explode); only their realpath is resolved. `max_depth` bounds
----the walk so a huge checkout stays cheap. Skips build/VC directories.
----@return table<number, {link=string,target=string}>
-function M.symlinked_dirs(root, io_, opts)
+---Incremental shallow walk for symlinked directories below `root` whose real
+---target is outside `root`. Split out of symlinked_dirs so a caller can spread
+---the directory walk across event-loop ticks instead of blocking the main
+---thread for the whole ~1 s on a big checkout. Links are never followed (a
+---whole AOSP tree would explode); only their realpath is resolved. The walk
+---is a depth-first traversal in the same sorted order as the original
+---recursive version, so feeding the returned step() to completion yields a
+---byte-for-byte identical link list.
+---
+---  local step, result = M.symlink_walker(root, io_, opts)
+---  while not step(64) do end       -- 64 entries per slice
+---  local links = result()
+---
+---@return function step(budget) -> done:boolean, function result() -> links
+function M.symlink_walker(root, io_, opts)
   opts = opts or {}
   local max_depth = opts.max_depth or 3
   local out, seen = {}, {}
-  if not io_ or not io_.list_dir then
-    return out
+  local stack = {} -- depth-first frames: {dir, depth, names, idx}
+  if io_ and io_.list_dir then
+    root = pathutil.normalize(root)
+    stack[1] = { dir = root, depth = 0, names = nil, idx = 0 }
   end
-  root = pathutil.normalize(root)
-  local function walk(dir, depth)
-    if depth > max_depth then
-      return
-    end
-    local names = io_.list_dir(dir)
-    if names == nil then
-      return
-    end
-    table.sort(names)
-    for _, name in ipairs(names) do
-      if not SKIP_DIRS[name] then
-        local p = pathutil.join(dir, name)
-        if io_.is_symlink and io_.is_symlink(p) then
-          local target = io_.realpath and io_.realpath(p) or nil
-          if
-            target
-            and target ~= p
-            and pathutil.is_absolute(target)
-            and not pathutil.is_within(root, target)
-          then
-            local key = p .. "\0" .. target
-            if not seen[key] then
-              seen[key] = true
-              out[#out + 1] = { link = p, target = target }
+  local function step(budget)
+    budget = budget or 64
+    local processed = 0
+    while #stack > 0 and processed < budget do
+      local frame = stack[#stack]
+      if frame.names == nil then
+        local names = io_.list_dir(frame.dir)
+        if names == nil then
+          table.remove(stack)
+          processed = processed + 1
+        else
+          table.sort(names)
+          frame.names, frame.idx = names, 0
+        end
+      elseif frame.idx >= #frame.names then
+        table.remove(stack)
+        processed = processed + 1
+      else
+        frame.idx = frame.idx + 1
+        processed = processed + 1
+        local name = frame.names[frame.idx]
+        if not SKIP_DIRS[name] then
+          local p = pathutil.join(frame.dir, name)
+          if io_.is_symlink and io_.is_symlink(p) then
+            local target = io_.realpath and io_.realpath(p) or nil
+            if
+              target
+              and target ~= p
+              and pathutil.is_absolute(target)
+              and not pathutil.is_within(root, target)
+            then
+              local key = p .. "\0" .. target
+              if not seen[key] then
+                seen[key] = true
+                out[#out + 1] = { link = p, target = target }
+              end
             end
+          elseif io_.is_dir and io_.is_dir(p) and frame.depth < max_depth then
+            stack[#stack + 1] = { dir = p, depth = frame.depth + 1, names = nil, idx = 0 }
           end
-        elseif io_.is_dir and io_.is_dir(p) then
-          walk(p, depth + 1)
         end
       end
     end
+    return #stack == 0
   end
-  walk(root, 0)
-  return out
+  local function result()
+    return out
+  end
+  return step, result
+end
+
+---Synchronous convenience wrapper: run the incremental walk to completion.
+---Kept as the public API for callers that need the full set immediately
+---(for_path/for_root/linked_source_paths and tests); the async prewarm path
+---drives symlink_walker() itself in bounded slices.
+---@return table<number, {link=string,target=string}>
+function M.symlinked_dirs(root, io_, opts)
+  local step, result = M.symlink_walker(root, io_, opts)
+  while not step(math.huge) do
+  end
+  return result()
 end
 
 ---Workspace folder for a document path.

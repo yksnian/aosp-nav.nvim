@@ -503,21 +503,58 @@ t.describe("E2E: setup + java session", function()
   t.it("symlink prewarm is scheduled once per root and warms the cache", function()
     local wr = require("aosp-nav.java.workspace_root")
     local aosp_nav = require("aosp-nav")
-    local real_walk = wr.symlinked_dirs
-    local walks = 0
-    wr.symlinked_dirs = function(...)
-      walks = walks + 1
-      return real_walk(...)
+    aosp_nav._clear_symlink_cache()
+    local real_walker = wr.symlink_walker
+    local created = 0
+    wr.symlink_walker = function(...)
+      created = created + 1
+      return real_walker(...)
     end
-    aosp_nav._clear_pinned_folders()
     t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), true, "first prewarm is scheduled")
-    -- schedule() is synchronous in the harness: the walk ran once and the
-    -- result is cached, so a second request is a no-op.
-    t.raw_eq(walks, 1, "prewarm walks the checkout exactly once")
+    t.raw_eq(created, 1, "prewarm creates exactly one walker per root")
+    -- defer_fn is synchronous in the harness: all slices run to completion
+    -- and the result is cached, so a second request is a no-op.
     t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), false, "a warm root is not rescheduled")
-    t.raw_eq(walks, 1, "a repeated prewarm does not walk again")
-    wr.symlinked_dirs = real_walk
-    aosp_nav._clear_pinned_folders()
+    t.raw_eq(created, 1, "a repeated prewarm does not walk again")
+    wr.symlink_walker = real_walker
+    aosp_nav._clear_symlink_cache()
+  end)
+
+  t.it("symlink prewarm walks in bounded slices across event-loop turns", function()
+    local wr = require("aosp-nav.java.workspace_root")
+    local aosp_nav = require("aosp-nav")
+    aosp_nav._clear_symlink_cache()
+    local real_walker = wr.symlink_walker
+    local budgets = {}
+    wr.symlink_walker = function(...)
+      local n = 0
+      return function(budget)
+        n = n + 1
+        budgets[#budgets + 1] = budget
+        return n >= 3 -- this walker needs three slices to finish
+      end, function()
+        return { { link = "link", target = "/outside" } }
+      end
+    end
+    shim.shim.defer_async = true
+    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), true)
+    t.raw_eq(#budgets, 0, "scheduling alone runs no walk (main thread not blocked)")
+    t.raw_eq(shim.flush_defers(1), 1, "one slice is queued on the event loop")
+    t.raw_eq(#budgets, 1, "exactly one slice ran in the first turn")
+    t.raw_eq(budgets[1], 64, "each slice is bounded to 64 directory entries")
+    t.raw_eq(
+      aosp_nav._schedule_symlink_prewarm(AOSP),
+      false,
+      "an in-flight prewarm is not duplicated"
+    )
+    shim.flush_defers(1)
+    t.raw_eq(#budgets, 2, "second turn runs the second slice")
+    shim.flush_defers(1)
+    t.raw_eq(#budgets, 3, "third turn finishes the walk")
+    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), false, "the completed walk is cached")
+    shim.shim.defer_async = false
+    wr.symlink_walker = real_walker
+    aosp_nav._clear_symlink_cache()
   end)
 
   t.it("a disabled session never leaves the statusline on scanning", function()

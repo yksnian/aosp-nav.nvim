@@ -200,7 +200,9 @@ local pinned_folders = {} -- AOSP root -> jdt.ls scope folder (declared here so
 -- root_dir hook and settings builder never walk a checkout more than once.
 local symlink_links = {} -- AOSP root -> { {link, target}, ... }
 local prewarmed_roots = {} -- AOSP root -> true (prewarm already scheduled)
+local symlink_walkers = {} -- AOSP root -> in-flight {step, result} slice walker
 local built_subtrees_cache = {} -- coarse root -> built checkouts below it
+local PREWARM_SLICE = 64 -- directory entries per event-loop turn (~a few ms)
 local function built_subtrees_for(root)
   if root == nil or root == "" then
     return {}
@@ -211,23 +213,42 @@ local function built_subtrees_for(root)
   end
   return built_subtrees_cache[root]
 end
+---Return a checkout's out-of-tree symlink map, completing a slice-driven
+---prewarm synchronously if one is in flight. A caller that reaches here is
+---about to make a correctness decision (claim an out-of-tree document) and
+---needs the full set NOW, so finishing the remaining slices in place is the
+---right trade: the walk is bounded to a few levels and only paid once.
 local function links_for_root(root)
   if root == nil or root == "" then
     return {}
   end
   root = pathutil.normalize(root)
   if symlink_links[root] == nil then
-    symlink_links[root] = workspace_root.symlinked_dirs(root, fs.io())
+    local walker = symlink_walkers[root]
+    if walker ~= nil then
+      local step, result = walker[1], walker[2]
+      while not step(math.huge) do
+      end
+      symlink_links[root] = result()
+      symlink_walkers[root] = nil
+    else
+      symlink_links[root] = workspace_root.symlinked_dirs(root, fs.io())
+    end
   end
   return symlink_links[root]
 end
 
----Warm a checkout's out-of-tree symlink map in an idle tick. The shallow
----checkout walk is the single largest cold-open cost (~1.4 s measured on a
----big tree); its result is memoized per process by links_for_root, so once
----warm every later lookup is free. Called at startup when the cwd is already
----inside AOSP, and again on the first root resolution when nvim started
----outside the tree. Never blocks the caller and never scans a non-AOSP path.
+---Warm a checkout's out-of-tree symlink map across MANY idle ticks. The
+---shallow checkout walk is the single largest cold-open cost (~1.1 s measured
+---on a big tree). Doing it in one vim.schedule callback still monopolized the
+---main thread for a full second on startup — j/k and telescope stuttered.
+---Instead the incremental walker processes PREWARM_SLICE directory entries per
+---vim.defer_fn turn, yielding to the editor between slices. Total work is
+---unchanged but no single turn blocks long enough to drop frames. The result
+---is memoized per process by links_for_root, so once warm every lookup is
+---free, and a caller that needs it before the last slice finishes (an actual
+---out-of-tree document) completes it synchronously via links_for_root above.
+---Never scans a non-AOSP path; index/JSON decoding is NOT done here.
 local function schedule_symlink_prewarm(root)
   if root == nil or root == "" then
     return false
@@ -237,9 +258,22 @@ local function schedule_symlink_prewarm(root)
     return false
   end
   prewarmed_roots[root] = true
-  vim.schedule(function()
-    pcall(links_for_root, root)
-  end)
+  local step, result = workspace_root.symlink_walker(root, fs.io())
+  symlink_walkers[root] = { step, result }
+  local function slice()
+    local walker = symlink_walkers[root]
+    if walker == nil then
+      return -- links_for_root finished it synchronously in the meantime
+    end
+    local done = walker[1](PREWARM_SLICE)
+    if done then
+      symlink_links[root] = walker[2]()
+      symlink_walkers[root] = nil
+    else
+      vim.defer_fn(slice, 0)
+    end
+  end
+  vim.defer_fn(slice, 0)
   return true
 end
 M._schedule_symlink_prewarm = schedule_symlink_prewarm
@@ -247,6 +281,7 @@ M._schedule_symlink_prewarm = schedule_symlink_prewarm
 local function clear_symlink_cache()
   symlink_links = {}
   prewarmed_roots = {}
+  symlink_walkers = {}
   built_subtrees_cache = {}
 end
 M._clear_symlink_cache = clear_symlink_cache
@@ -854,19 +889,15 @@ function M.setup(opts)
       local root = cwd ~= "" and root_for(cwd) or nil
       if root ~= nil then
         local deps = guard_attach_deps()
+        -- The eclipse-guard scan is an async `rg` subprocess (uv.spawn); it
+        -- never occupies the editor main thread, so keeping it at startup is
+        -- free. The two heavy SYNCHRONOUS prewarms were removed: decoding the
+        -- ~60 MB soong index (~500 ms) and the shallow symlink walk (~1.1 s)
+        -- used to run in idle ticks that still blocked j/k and telescope for
+        -- a second each. Both are now paid lazily, only by the code paths
+        -- that actually need them (jdt.ls settings / an out-of-tree document)
+        -- and the symlink walk is sliced across event-loop turns.
         guard_attach.prewarm(effective_folder(root), deps)
-        -- Same trick for the soong build index: decoding the ~60 MB
-        -- module_bp_java_deps.json costs ~600 ms on a fresh process, and
-        -- jdtls_settings() (called while opening the FIRST java buffer) used
-        -- to pay it synchronously. Parse it once here in an idle tick so the
-        -- first buffer-open is a process-cache hit. Non-AOSP cwds skip this
-        -- entirely; a missing index is a no-op.
-        guard_attach.prewarm_index(root, deps)
-        -- Same trick for the checkout's out-of-tree symlink map: the shallow
-        -- walk costs ~1.4 s cold and used to land synchronously on the first
-        -- linked source. Warm it in an idle tick so an out-of-tree document
-        -- opened later finds the cache already populated.
-        schedule_symlink_prewarm(root)
       end
     end)
   end
