@@ -559,6 +559,40 @@ t.describe("E2E: setup + java session", function()
     aosp_nav._clear_pinned_folders()
   end)
 
+  t.it("a non-AOSP cwd never triggers a symlink walk", function()
+    local wr = require("aosp-nav.java.workspace_root")
+    local ar = require("aosp-nav.android_root")
+    local aosp_nav = require("aosp-nav")
+    local plain = "/tmp/aosp-nav-e2e-plain-cwd"
+    sh("rm -rf " .. plain)
+    mkdirs(plain .. "/notes")
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+    shim._cwd = plain
+    local real_dirs, real_walker = wr.symlinked_dirs, wr.symlink_walker
+    local walks, walkers = 0, 0
+    wr.symlinked_dirs = function(...)
+      walks = walks + 1
+      return real_dirs(...)
+    end
+    wr.symlink_walker = function(...)
+      walkers = walkers + 1
+      return real_walker(...)
+    end
+    -- The startup / root_dir path used to pass the cwd straight into a
+    -- depth-3 synchronous directory walk (150-500 ms on a real home dir).
+    t.falsy(aosp_nav._root_for(plain .. "/notes/Note.java"), "a plain cwd owns no checkout")
+    t.raw_eq(aosp_nav._schedule_symlink_prewarm(plain), false, "no walker for a plain cwd")
+    t.raw_eq(walks, 0, "no synchronous checkout walk on a non-AOSP path")
+    t.raw_eq(walkers, 0, "no sliced walker on a non-AOSP path")
+    -- The guard must not block the real checkout: its walk is still allowed.
+    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), true, "a built checkout still prewarms")
+    wr.symlinked_dirs, wr.symlink_walker = real_dirs, real_walker
+    sh("rm -rf " .. plain)
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+  end)
+
   t.it("symlink prewarm is scheduled once per root and warms the cache", function()
     local wr = require("aosp-nav.java.workspace_root")
     local aosp_nav = require("aosp-nav")

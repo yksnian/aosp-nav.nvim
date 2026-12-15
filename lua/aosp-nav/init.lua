@@ -212,6 +212,18 @@ local function built_subtrees_for(root)
   end
   return built_subtrees_cache[root]
 end
+---Cheap AOSP check that keeps symlink walks off non-checkout paths.
+---workspace_folders() is just cwd, so opening nvim with no file (or outside
+---any checkout) would otherwise hand $HOME to a depth-3 directory walk:
+---~150 ms here and 500 ms+ on a big tree, all synchronous on the startup or
+---first-file path. Such a path cannot own a checkout's out-of-tree links,
+---so its link set is empty by definition. detection is memoized and costs
+---only a handful of stats (~0.01 ms measured).
+local function is_checkout_path(root)
+  local ok, detected = pcall(ar.detect_aosp_root, root, fs.is_dir, fs.is_file)
+  return ok and detected ~= nil
+end
+
 ---Return a checkout's out-of-tree symlink map, completing a slice-driven
 ---prewarm synchronously if one is in flight. A caller that reaches here is
 ---about to make a correctness decision (claim an out-of-tree document) and
@@ -230,6 +242,10 @@ local function links_for_root(root)
       end
       symlink_links[root] = result()
       symlink_walkers[root] = nil
+    elseif not is_checkout_path(root) then
+      -- remember the empty set: retrying the guard on every lookup is cheap,
+      -- but retrying the WALK is what used to stall startup.
+      symlink_links[root] = {}
     else
       symlink_links[root] = workspace_root.symlinked_dirs(root, fs.io())
     end
@@ -254,6 +270,11 @@ local function schedule_symlink_prewarm(root)
   end
   root = pathutil.normalize(root)
   if symlink_links[root] ~= nil or prewarmed_roots[root] then
+    return false
+  end
+  if not is_checkout_path(root) then
+    -- do not mark prewarmed: a tree can gain its AOSP markers later, and the
+    -- guard is cheap enough to run again when that happens.
     return false
   end
   prewarmed_roots[root] = true
@@ -913,7 +934,10 @@ function M.setup(opts)
   if C.opts.enabled then
     pcall(function()
       local cwd = vim.fn.getcwd()
-      local root = cwd ~= "" and root_for(cwd) or nil
+      -- Cheap AOSP-only detection, NOT root_for(): that would consult linked
+      -- roots and could finish a full symlink walk synchronously on the
+      -- startup path. resolve_root() only stats ancestors (memoized).
+      local root = cwd ~= "" and ar.resolve_root(cwd, nil, fs.is_dir, fs.is_file) or nil
       if root ~= nil then
         local deps = guard_attach_deps()
         -- The eclipse-guard scan is an async `rg` subprocess (uv.spawn); it
