@@ -180,9 +180,6 @@ local function run_for_readme(readme_path)
   package.preload["aosp-nav"] = function()
     return stub
   end
-  package.preload["aosp-nav.status"] = function()
-    return { setup_lualine = function() end }
-  end
 
   -- minimal `vim` global: the lspconfig wiring reads vim.lsp.config.clangd
   _G.vim = _G.vim or { lsp = {} }

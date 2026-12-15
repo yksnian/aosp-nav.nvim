@@ -245,6 +245,76 @@ t.describe("jvm_lifecycle: reap (startup path)", function()
   end)
 end)
 
+t.describe("jvm_lifecycle: startup orphan reap (all workspaces)", function()
+  t.it("finds orphans across every -data dir, not just one", function()
+    reset({
+      [200] = { ppid = 1, cmdline = jdtls_argv(D) },
+      [201] = { ppid = 1, cmdline = jdtls_argv(OTHER) },
+    }, 100)
+    local orphans = lc.orphan_jvms()
+    t.eq(#orphans, 2, "both workspaces' orphan JVMs are found")
+    t.raw_eq(orphans[1].data_dir, D)
+    t.raw_eq(orphans[2].data_dir, OTHER)
+  end)
+
+  t.it("signals every orphan regardless of workspace", function()
+    reset({
+      [200] = { ppid = 1, cmdline = jdtls_argv(D) },
+      [201] = { ppid = 1, cmdline = jdtls_argv(OTHER) },
+    }, 100)
+    local reaped = lc.reap_orphans()
+    t.eq(#reaped, 2)
+    t.eq(#signals, 2)
+    t.falsy(processes[200], "first orphan gone")
+    t.falsy(processes[201], "second orphan gone")
+  end)
+
+  t.it("never touches a JVM with a live nvim ancestor", function()
+    reset({
+      [200] = { ppid = 210, cmdline = jdtls_argv(D) }, -- served by live nvim
+      [210] = { ppid = 999, cmdline = { "nvim" } },
+      [999] = { ppid = 1, cmdline = { "nvim" } },
+      [201] = { ppid = 1, cmdline = jdtls_argv(OTHER) }, -- true orphan
+    }, 100)
+    local reaped = lc.reap_orphans()
+    t.eq(#reaped, 1)
+    t.raw_eq(reaped[1], 201)
+    t.truthy(processes[200], "a second editor's JVM is untouched")
+    t.falsy(processes[201], "only the orphan is signalled")
+  end)
+
+  t.it("never touches a JVM claimed by this session", function()
+    reset({
+      [200] = { ppid = 1, cmdline = jdtls_argv(D) }, -- looks orphaned
+    }, nil)
+    lc.claim(200, D)
+    local reaped = lc.reap_orphans()
+    t.eq(#reaped, 0, "a claimed pid is not a startup orphan")
+    t.eq(#signals, 0)
+  end)
+
+  t.it("ignores non-jdtls JVMs (e.g. Gradle daemons)", function()
+    reset({
+      [200] = { ppid = 1, cmdline = { "java", "-cp", "gradle-launcher.jar", "GradleDaemon" } },
+      [201] = { ppid = 1, cmdline = jdtls_argv(D) },
+    }, 100)
+    local reaped = lc.reap_orphans()
+    t.eq(#reaped, 1)
+    t.raw_eq(reaped[1], 201)
+    t.truthy(processes[200], "the Gradle daemon is left alone")
+  end)
+
+  t.it("no-op with no orphans", function()
+    reset({
+      [200] = { ppid = 210, cmdline = jdtls_argv(D) },
+      [210] = { ppid = 999, cmdline = { "nvim" } },
+      [999] = { ppid = 1, cmdline = { "nvim" } },
+    }, 100)
+    t.eq(#lc.reap_orphans(), 0)
+    t.eq(#signals, 0)
+  end)
+end)
+
 t.describe("jvm_lifecycle: reap reports whether it is safe to start", function()
   t.it("confirmed=true when every signalled orphan exited", function()
     reset({

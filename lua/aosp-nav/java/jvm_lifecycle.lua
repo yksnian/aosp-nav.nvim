@@ -365,6 +365,60 @@ function M._claims()
   return out
 end
 
+---Find jdt.ls JVMs that are orphaned (no live nvim anywhere in the parent
+---chain) and not claimed by this session, across ALL -data dirs. Unlike
+---jvms_for()/reap() this is not scoped to one workspace: a stale JVM from a
+---previous session on any checkout keeps indexing at ~45% CPU and makes
+---every editor action in the system stutter, including plain `vi file`
+---which never starts jdt.ls and so never reaches the start-time reap().
+---@return table[] list of { pid, ppid, data_dir, cmdline, orphan, ours }
+function M.orphan_jvms()
+  local out = {}
+  local current_pid = proc.pid and proc.pid() or nil
+  for _, pid in ipairs(proc.list_pids()) do
+    local cmdline = proc.read_file("/proc/" .. pid .. "/cmdline")
+    if M.is_jdtls_cmdline(cmdline) then
+      local stat = proc.read_file("/proc/" .. pid .. "/stat")
+      local chain = M.chain_info(pid, current_pid)
+      if not chain.has_nvim and claimed[pid] == nil then
+        out[#out + 1] = {
+          pid = pid,
+          ppid = ppid_from_stat(stat),
+          data_dir = M.data_dir_from_cmdline(cmdline),
+          cmdline = cmdline,
+          orphan = true,
+          ours = chain.contains_cur,
+        }
+      end
+    end
+  end
+  return out
+end
+
+---SIGTERM orphaned jdt.ls JVMs from any previous session. Wired to a startup
+---idle tick so a stale importer is retired even when the user only edits a
+---plain text file (no jdt.ls start, hence no reap()). Fire-and-forget: does
+---NOT wait — an orphan's parent is gone, so there is no live shutdown to
+---race; it flushes on its own SIGTERM hook. Same safety as reap(): a JVM
+---whose ancestor is a live nvim is never an orphan and is left alone.
+---@return number[] pids signalled
+function M.reap_orphans()
+  local out = {}
+  for _, j in ipairs(M.orphan_jvms()) do
+    log(
+      "SIGTERM orphan jdt.ls pid "
+        .. tostring(j.pid)
+        .. " on startup ("
+        .. tostring(j.data_dir)
+        .. ")"
+    )
+    if signal(j.pid, 15) then
+      out[#out + 1] = j.pid
+    end
+  end
+  return out
+end
+
 -- ----------------------------------------------- pure decision fns --
 ---Which claimed PIDs must be signalled on exit: still alive, cmdline still
 ---resolves to the SAME -data dir (guards PID reuse).

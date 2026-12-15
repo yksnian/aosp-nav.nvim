@@ -1,8 +1,9 @@
--- status.lua: statusline API + lualine component.
+-- status.lua: statusline state API.
 --
 -- Per-root "jars applied" state with a global variable (vim.g.aosp_nav) so
--- any statusline (lualine, heirline, fidget...) can show it; the plugin
--- spec in the README wires a lualine component automatically.
+-- any statusline can show it. The plugin does not install into any statusline
+-- itself: `component()` is a plain function the user may wire up manually,
+-- and `publish()` fires a User autocmd.
 --
 -- States: idle / scanning / ready(n) / source-only / blocked(n stale)
 -- `no-out` is kept as a legacy alias for callers that still publish it.
@@ -34,7 +35,7 @@ local function publish()
     detail = e and e.detail or nil,
     blocked = S.blocked,
   }
-  -- lualine component + user autocmd
+  -- let statuslines / integrations refresh on state change
   if vim.api then
     pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "AospNavStatus" })
   end
@@ -76,7 +77,8 @@ function M.set_blocked(n)
   publish()
 end
 
----The lualine component body: "AOSP:774" / "AOSP:…" / "" outside trees.
+---Plain statusline component body: "AOSP:774" / "AOSP:…" / "" outside
+---trees. Wire it into your statusline yourself if you want it displayed.
 function M.component()
   local g = vim and vim.g and vim.g.aosp_nav
   if g == nil or g.status == "idle" then
@@ -98,28 +100,6 @@ function M.component()
     return string.format("AOSP:%d%s", g.jars or 0, scope)
   end
   return ""
-end
-
----lualine component registration (called by the plugin spec when lualine
----is present; appended to section_x once, no-op when already there).
-function M.setup_lualine()
-  local ok, lualine = pcall(require, "lualine")
-  if not ok then
-    return false
-  end
-  local cfg = lualine.get_config()
-  local section = cfg and cfg.sections and cfg.sections.lualine_x
-  if type(section) ~= "table" then
-    return false
-  end
-  for _, c in ipairs(section) do
-    if type(c) == "table" and c[1] == "aosp-nav" then
-      return true
-    end
-  end
-  table.insert(section, { "aosp-nav" })
-  lualine.setup(cfg)
-  return true
 end
 
 function M._reset()

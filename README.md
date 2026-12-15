@@ -46,8 +46,6 @@ return {
         opts = function(_, opts) require("aosp-nav").lspconfig_opts(opts) end },
       { "nvimtools/none-ls.nvim", optional = true,
         opts = function(_, opts) require("aosp-nav").none_ls_opts(opts) end },
-      { "nvim-lualine/lualine.nvim", optional = true,
-        opts = function() require("aosp-nav.status").setup_lualine() end },
     },
   },
 }

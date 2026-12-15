@@ -6,12 +6,11 @@
 --
 --   require("aosp-nav").jdtls_opts(opts)     -- nvim-jdtls opts hook
 --   require("aosp-nav").clangd_on_new_config -- lspconfig hook
---   require("aosp-nav").status_component     -- lualine component fn
 --
 -- The recommended LazyVim spec (README) adds this plugin together with
--- thin specs for nvim-jdtls / nvim-lspconfig / none-ls / lualine so the
--- hooks apply without any manual wiring; specs() is only a helper for
--- setups where this module is already loadable at spec-assembly time.
+-- thin specs for nvim-jdtls / nvim-lspconfig / none-ls so the hooks apply
+-- without any manual wiring; specs() is only a helper for setups where this
+-- module is already loadable at spec-assembly time.
 
 local pathutil = require("aosp-nav.util.path")
 local config_mod = require("aosp-nav.config")
@@ -654,6 +653,23 @@ function M.setup(opts)
 
   session.init(deps)
 
+  -- Retire jdt.ls JVMs orphaned by a PREVIOUS nvim session (plain `:qa!`,
+  -- crash, killed terminal). An orphan keeps indexing its whole checkout at
+  -- ~45% CPU; because `vi file` never starts jdt.ls, the start-time reap()
+  -- in the root_dir hook never runs for it — so every editor action in this
+  -- system stalls until something else reaps it. Do this in an idle tick
+  -- (never on the setup path) and unconditionally: the orphan may belong to
+  -- any checkout, even when this nvim opens a non-AOSP file. reap_orphans()
+  -- only signals JVMs with NO live nvim in their parent chain, so a second
+  -- editor legitimately using a workspace is never touched.
+  if vim.schedule then
+    vim.schedule(function()
+      pcall(jvm_lifecycle.reap_orphans)
+    end)
+  else
+    pcall(jvm_lifecycle.reap_orphans)
+  end
+
   -- a jdt.ls workspace that crashed (OOM / JVM crash) re-imports its
   -- half-written state on the next initialize and never converges; delete
   -- it now, while no client is running yet (marks with a live client are
@@ -676,11 +692,9 @@ function M.setup(opts)
   require("aosp-nav.clangd.controller").init(deps)
   commands.register(deps)
 
-  -- statusline global (lualine integration is one require away)
+  -- statusline state global. The plugin does not install into any statusline;
+  -- users wire `require("aosp-nav.status").component()` into theirs if wanted.
   status.set(nil, "idle", 0)
-  pcall(function()
-    status.setup_lualine()
-  end)
 
   -- autocmds: the triggers
   C.augroup = vim.api.nvim_create_augroup("aosp-nav", { clear = true })
@@ -1430,11 +1444,6 @@ function M.none_ls_opts(opts)
   end
 end
 
----lualine component function.
-M.status_component = function()
-  return require("aosp-nav.status").component()
-end
-
 ---Lazy.nvim spec contributions — all logic lives in the plugin. Each entry
 ---is only a one-line wrapper and opts functions MUTATE (never return a
 ---table), preserving LazyVim's defaults.
@@ -1465,15 +1474,6 @@ function M.specs()
       optional = true,
       opts = function(_, opts)
         M.none_ls_opts(opts)
-      end,
-    },
-    {
-      "nvim-lualine/lualine.nvim",
-      optional = true,
-      opts = function()
-        pcall(function()
-          require("aosp-nav.status").setup_lualine()
-        end)
       end,
     },
   }

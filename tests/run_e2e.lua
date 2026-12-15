@@ -1209,13 +1209,12 @@ t.describe("E2E: clangd channel", function()
     t.raw_eq(opts.servers.clangd.cmd, wrapped, "second pass must not nest wrappers")
   end)
 
-  t.it("specs() exposes all four one-line wiring entries", function()
+  t.it("specs() exposes all three one-line wiring entries", function()
     local nav = require("aosp-nav")
     local expected = {
       "mfussenegger/nvim-jdtls",
       "neovim/nvim-lspconfig",
       "nvimtools/none-ls.nvim",
-      "nvim-lualine/lualine.nvim",
     }
     local specs = nav.specs()
     t.raw_eq(#specs, #expected)
