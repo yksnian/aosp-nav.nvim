@@ -66,6 +66,12 @@ function Store:cache_file(root)
   return pathutil.join(self:root_dir(root), "jars.json")
 end
 
+---The per-root start-settings cache. Small: only the derived `java` settings
+---fragment, not the index it was computed from (see session.cached_java_settings).
+function Store:settings_file(root)
+  return pathutil.join(self:root_dir(root), "start-settings.json")
+end
+
 ---The managed clangd CDB dir for a root.
 function Store:cdb_dir(root)
   return pathutil.join(self:root_dir(root), "cpp")
@@ -368,6 +374,7 @@ end
 ---Remove the per-root state file entirely.
 function Store:clear(root)
   os.remove(self:state_file(root))
+  os.remove(self:settings_file(root))
 end
 
 ---List every per-checkout folder name (aosp-<djb2>) under the store base.
@@ -447,8 +454,27 @@ function Store:write_cache(root, value)
   return write_json_file(self:cache_file(root), value)
 end
 
+---Read the cached start-settings fragment (raw table, or nil). Kept separate
+---from the jar cache so a forced jar rescan never loses the fragment, and so
+---a corrupt file cannot invalidate the jar list.
+function Store:read_settings(root)
+  local v, err = read_json_file(self:settings_file(root))
+  if err then
+    report_corrupt_file(self:settings_file(root), err)
+    return nil, err
+  end
+  return v
+end
+
+---Atomically write the cached start-settings fragment.
+function Store:write_settings(root, value)
+  self:ensure_dir()
+  return write_json_file(self:settings_file(root), value)
+end
+
 function Store:remove_cache(root)
   os.remove(self:cache_file(root))
+  os.remove(self:settings_file(root))
 end
 
 ---One-time migration from the legacy single-directory layout

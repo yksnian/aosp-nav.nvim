@@ -77,6 +77,28 @@ t.describe("state Store", function()
     os.execute("rm -rf '" .. tmp .. "'")
   end)
 
+  t.it("start-settings cache round-trips and is cleared with the jar cache", function()
+    local s = setup_store()
+    t.raw_eq(s:read_settings("/aosp"), nil)
+    t.truthy(s:settings_file("/aosp") ~= s:cache_file("/aosp"))
+    local fragment = {
+      key = "abc",
+      entries = { { scope = "s1", settings = { project = { sourcePaths = { "x" } } } } },
+    }
+    s:write_settings("/aosp", fragment)
+    local c = s:read_settings("/aosp")
+    t.raw_eq(c.key, "abc")
+    t.raw_eq(c.entries[1].scope, "s1")
+    t.same_list(c.entries[1].settings.project.sourcePaths, { "x" })
+    s:write_cache("/aosp", { version = 8, jars = { "/x/a.jar" } })
+    s:remove_cache("/aosp")
+    t.raw_eq(s:read_settings("/aosp"), nil, "a forced jar rescan drops the derived fragment")
+    s:write_settings("/aosp", fragment)
+    s:clear("/aosp")
+    t.raw_eq(s:read_settings("/aosp"), nil, "clearing per-root state drops it too")
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
+
   t.it("per-checkout files share one folder, global stays at the root", function()
     local s = setup_store()
     local h = require("aosp-nav.infra.hash").djb2("/aosp")

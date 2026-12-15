@@ -800,6 +800,38 @@ t.describe("E2E: setup + java session", function()
     end
   end)
 
+  t.it("the start fragment is reused without decoding the soong index again", function()
+    local aosp_nav = require("aosp-nav")
+    local session = require("aosp-nav.session")
+    local mi = require("aosp-nav.jar.module_index")
+    shim._cwd = AOSP
+    shim.set_active_file(
+      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
+      "java"
+    )
+    -- First call derives and persists the fragment for this scope.
+    session._state().sessions[AOSP] = nil
+    local first = aosp_nav.jdtls_settings(AOSP)
+    t.truthy(first and first.project)
+    local real = mi.load_index
+    local calls = 0
+    mi.load_index = function(...)
+      calls = calls + 1
+      return real(...)
+    end
+    -- A fresh nvim process (no settled session) must read the cached fragment
+    -- instead of paying the index decode on the first Java file open.
+    session._state().sessions[AOSP] = nil
+    local second = aosp_nav.jdtls_settings(AOSP)
+    mi.load_index = real
+    t.eq(calls, 0, "a warm start-settings cache never decodes the index")
+    t.truthy(second and second.project, "the cached fragment still carries the project settings")
+    t.truthy(
+      second.project.sourcePaths and #second.project.sourcePaths > 0,
+      "sourcePaths still reach project creation on a cache hit"
+    )
+  end)
+
   t.it("a running jdt.ls receives live settings + source-path sync", function()
     local session = require("aosp-nav.session")
     local client = shim.make_jdtls_client(AOSP)

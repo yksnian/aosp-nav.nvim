@@ -29,6 +29,8 @@
 local pathutil = require("aosp-nav.util.path")
 local async = require("aosp-nav.infra.async")
 local fs = require("aosp-nav.infra.fs")
+local json = require("aosp-nav.infra.json")
+local hash = require("aosp-nav.infra.hash")
 local walk = require("aosp-nav.infra.walk")
 local cache_model = require("aosp-nav.core.cache_model")
 local config_mod = require("aosp-nav.config")
@@ -1043,6 +1045,109 @@ register_attach_reapply = function()
   end)
 end
 
+-- Version of the derived start-settings fragment stored on disk. Bump when
+-- build_settings() changes shape so old fragments are never replayed.
+local SETTINGS_CACHE_VERSION = 1
+local SETTINGS_CACHE_SCOPES = 8
+
+local function sorted_copy(list)
+  local out = {}
+  for _, v in ipairs(list or {}) do
+    out[#out + 1] = v
+  end
+  table.sort(out)
+  return out
+end
+
+---Fingerprint of every CHEAP input shared by all window scopes of a root.
+---The expensive inputs (soong index, jar closure, auto-selected module roots)
+---are deterministic functions of these plus the build stamp, so a key hit
+---means a previously derived fragment is reusable without decoding the
+---~60 MB index on the cold-open path. `cache_ok` captures jar-cache validity:
+---an invalid jar cache must still produce the start-only fragment (no jars).
+---The async eclipse-guard `rg` scan reports the same pattern SET in a
+---different order on each process, so exclusions are hashed sorted.
+local function settings_base_key(root, cfg, fhash, stamp, cache_ok)
+  local ok, encoded = pcall(json.encode, {
+    version = SETTINGS_CACHE_VERSION,
+    root = root,
+    filters = fhash,
+    stamp = stamp,
+    cache_ok = cache_ok and true or false,
+    guard = sorted_copy(cfg._guard_exclusions),
+    source_roots = cfg.source_roots or {},
+  })
+  if not ok then
+    return nil
+  end
+  return hash.djb2(encoded)
+end
+
+---One scope = (workspace folder, jdt.ls client root, explicit module picks).
+---A single checkout can host many scopes (Wifi / Connectivity / frameworks),
+---so the cache keeps one fragment per scope instead of invalidating the whole
+---file when the user opens a historic file from another module.
+local function settings_scope_key(root, folder, modules)
+  local ws = nil
+  pcall(function()
+    ws = S.deps.workspace_root_for and S.deps.workspace_root_for(root) or nil
+  end)
+  local ok, encoded = pcall(json.encode, {
+    folder = folder or "",
+    client_root = ws and pathutil.normalize(ws) or "",
+    modules = sorted_copy(modules),
+  })
+  if not ok then
+    return nil
+  end
+  return hash.djb2(encoded)
+end
+
+---Read the derived fragment for one scope, written by a previous session.
+local function cached_start_settings(root, base, scope)
+  if base == nil or scope == nil or not S.deps or not S.deps.store then
+    return nil
+  end
+  local store = S.deps.store
+  if type(store.read_settings) ~= "function" then
+    return nil
+  end
+  local ok, c = pcall(store.read_settings, store, root)
+  if not ok or type(c) ~= "table" or c.key ~= base or type(c.entries) ~= "table" then
+    return nil
+  end
+  for _, e in ipairs(c.entries) do
+    if type(e) == "table" and e.scope == scope and type(e.settings) == "table" then
+      return e.settings
+    end
+  end
+  return nil
+end
+
+---Merge one derived fragment into the per-root scope cache (MRU, capped).
+local function save_start_settings(root, base, scope, settings)
+  if base == nil or scope == nil or not S.deps or not S.deps.store then
+    return
+  end
+  local store = S.deps.store
+  if type(store.write_settings) ~= "function" or type(store.read_settings) ~= "function" then
+    return
+  end
+  pcall(function()
+    local ok, c = pcall(store.read_settings, store, root)
+    local entries = {}
+    if ok and type(c) == "table" and c.key == base and type(c.entries) == "table" then
+      for _, e in ipairs(c.entries) do
+        if type(e) == "table" and e.scope ~= scope and #entries < SETTINGS_CACHE_SCOPES - 1 then
+          entries[#entries + 1] = e
+        end
+      end
+    end
+    table.insert(entries, 1, { scope = scope, settings = settings })
+    store:write_settings(root, { key = base, entries = entries })
+  end)
+end
+
 ---Sync settings fragment for the jdtls opts hook (cache-based, no scan).
 ---
 ---The importer switches + guard exclusions are START-ONLY settings: jdt.ls
@@ -1067,8 +1172,9 @@ function M.cached_java_settings(root)
   local ex = config_mod.effective_exclusions(cfg, defaults_mod.defaults)
   local fhash = cache_model.filters_hash(ex)
   local cache = S.deps.store:read_cache(root)
+  local stamp = build_stamp(root)
   local cache_ok = cache ~= nil
-    and cache_model.is_cache_valid(cache, cache_model.CACHE_VERSION, fhash, build_stamp(root))
+    and cache_model.is_cache_valid(cache, cache_model.CACHE_VERSION, fhash, stamp)
   local jars = cache_ok and cache.jars or nil
   if jars ~= nil and #jars == 0 then
     jars = nil
@@ -1084,6 +1190,17 @@ function M.cached_java_settings(root)
       -- root window: same derived defaults as the live scan (see _scan_root)
       modules = M.DEFAULT_ROOT_MODULES
     end
+  end
+
+  -- A previous session already derived this exact fragment. Reading a few KB
+  -- replaces the ~2 s cold computation (index decode + auto module selection
+  -- + jar plan) that the jdtls opts hook otherwise pays while the first Java
+  -- buffer is opening.
+  local base = settings_base_key(root, cfg, fhash, stamp, cache_ok)
+  local scope = settings_scope_key(root, folder, modules)
+  local hit = cached_start_settings(root, base, scope)
+  if hit then
+    return hit
   end
 
   local io_ = fs.io()
@@ -1175,13 +1292,17 @@ function M.cached_java_settings(root)
   local autobuild_off = autobuild_off_for(root, folder, sp and #sp.rel_paths or 0)
   local rel_paths, import_exclusions = workspace_adjust(root, folder, sp, io_)
 
-  return jdtls_channel.build_settings(root, {
+  local fragment = jdtls_channel.build_settings(root, {
     jars = plan_jars,
     source_paths = rel_paths,
   }, {
     import_exclusions = import_exclusions,
     autobuild_off = autobuild_off,
   })
+  -- Warm the next nvim process: its jdtls opts hook then reads this instead
+  -- of decoding the soong index on the first Java file open.
+  save_start_settings(root, base, scope, fragment)
+  return fragment
 end
 
 -- ------------------------------------------------------------ the scan --
@@ -1527,6 +1648,17 @@ function M._scan_root(root)
     import_exclusions = import_exclusions,
     autobuild_off = autobuild_off,
   })
+  if not source_only then
+    -- The scan already derived the exact start fragment; persist it so the
+    -- NEXT nvim process does not repeat the synchronous ~2 s derivation in
+    -- its jdtls opts hook while the first Java buffer opens.
+    save_start_settings(
+      root,
+      settings_base_key(root, cfg, fhash, stamp, true),
+      settings_scope_key(root, window_folder, modules),
+      sess.settings_fragment
+    )
+  end
   -- No automatic project recreate here. The start fragment is used by the
   -- next NATURAL jdt.ls start; the current server converges through the
   -- ServiceReady-gated live push and its source cycle (see apply_to_client).
