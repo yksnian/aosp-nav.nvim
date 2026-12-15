@@ -425,7 +425,9 @@ local function workspace_adjust(root, folder, sp, io_)
   end
   jdtls_channel.register_workspace(root, ws)
   -- jdt.ls resolves sourcePaths against ITS root, no longer the AOSP scope.
-  rel = workspace_root.rebase_source_paths(rel, folder, ws) or {}
+  -- Pass io_ so alias-prefixed roots are canonicalized to the same form as
+  -- Neovim's document URIs (see rebase_source_paths).
+  rel = workspace_root.rebase_source_paths(rel, folder, ws, io_) or {}
   -- The linked directory itself also needs a source root: otherwise gd works
   -- for the open file (its URI is inside the workspace) but not for sibling
   -- classes in the same vendor tree.
@@ -530,8 +532,13 @@ local function apply_to_client_impl(root, sess, client)
   if sess.source_paths and dir then
     local base = pathutil.normalize(dir)
     sp_rel = {}
+    -- Neovim canonicalizes buffer names, so the LSP document URI is the real
+    -- path while a scanned source root may keep the checkout's alias prefix.
+    -- jdt.ls matches by path string, so resolve each root to the document's
+    -- form before rebasing it to the client root (see canonical_rel).
+    local io_ = { realpath = fs.realpath }
     for _, abs in ipairs(sess.source_paths.abs_paths) do
-      local rel = pathutil.relative(base, pathutil.normalize(abs))
+      local rel = workspace_root.canonical_rel(abs, base, io_)
       if rel == nil then
         skipped = skipped + 1
       else

@@ -195,14 +195,52 @@ function M.for_root(root, io_, opts)
   return ancestor
 end
 
+---Resolve an absolute source root to a path relative to `base`, canonicalized
+---the same way Neovim canonicalizes buffer names. The LSP document URI uses
+---the real path while a source root scanned from the checkout may still carry
+---an alias prefix (e.g. checkout/vendor/device/... vs vendor/device/...).
+---jdt.ls matches a document to a source root by path string, so the two must
+---share one form or package inference falls back to the wrong directory.
+---
+---The canonical form wins when it still maps inside `base`; if the target
+---escaped, the original (alias) form is kept when that one was injectable.
+---Returns nil only when neither form is inside `base`. Real directories are
+---unchanged by realpath.
+---@param abs string absolute source root
+---@param base string absolute base (client root / workspace folder)
+---@param io_ table|nil optional injected io; uses io_.realpath when present
+---@return string|nil
+function M.canonical_rel(abs, base, io_)
+  abs = pathutil.normalize(abs)
+  base = pathutil.normalize(base)
+  local rel = pathutil.relative(base, abs)
+  local canon = io_ and io_.realpath or nil
+  if canon then
+    local real_rel = pathutil.relative(base, canon(abs))
+    if real_rel ~= nil then
+      rel = real_rel
+    end
+  end
+  return rel
+end
+
 ---Rebase `sourcePaths` entries from the scope folder (their original base)
 ---to the lifted workspace folder. Returns a new list; entries outside the
 ---workspace are dropped (jdt.ls rejects paths outside its root).
+---
+---When `io_` supplies realpath, each entry is canonicalized before rebasing.
+---Neovim canonicalizes buffer names, so the LSP document URI is the real path
+---while a source root scanned from the checkout may still carry the alias
+---prefix (e.g. checkout/vendor/device/... vs vendor/device/...). jdt.ls matches
+---by path string, so the alias form would not cover the document and package
+---inference would fall back to the wrong directory. Resolving the root to the
+---same form as the document keeps them aligned. Real directories are unchanged.
 ---@param rel_paths table|nil paths relative to `folder`
 ---@param folder string absolute scope folder
 ---@param workspace string absolute jdt.ls workspace folder
+---@param io_ table|nil optional injected io; uses io_.realpath when present
 ---@return table|nil
-function M.rebase_source_paths(rel_paths, folder, workspace)
+function M.rebase_source_paths(rel_paths, folder, workspace, io_)
   if rel_paths == nil or #rel_paths == 0 then
     return rel_paths
   end
@@ -214,7 +252,7 @@ function M.rebase_source_paths(rel_paths, folder, workspace)
   local out = {}
   for _, rel in ipairs(rel_paths) do
     local abs = pathutil.join(folder, rel)
-    local next_rel = pathutil.relative(workspace, abs)
+    local next_rel = M.canonical_rel(abs, workspace, io_)
     if next_rel ~= nil then
       if next_rel == "" then
         next_rel = "."

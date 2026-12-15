@@ -120,6 +120,56 @@ t.describe("workspace_root: document routing", function()
   end)
 end)
 
+t.describe("workspace_root: canonical source rel", function()
+  t.it("maps an alias source root to the document's real path", function()
+    -- Neovim gives the LSP a canonical URI; the scanned root keeps the alias.
+    local base = ANCESTOR
+    local io_ = {
+      realpath = function(p)
+        return (p:gsub("^" .. AOSP .. "/vendor/device/", ANCESTOR .. "/real/device/"))
+      end,
+    }
+    local rel = wr.canonical_rel(AOSP .. "/vendor/device/packages/Wifi/service/java", base, io_)
+    t.raw_eq(rel, "real/device/packages/Wifi/service/java")
+  end)
+
+  t.it("leaves a real directory unchanged", function()
+    local io_ = {
+      realpath = function(p)
+        return p
+      end,
+    }
+    local rel =
+      wr.canonical_rel(ANCESTOR .. "/google/aosp/frameworks/base/core/java", ANCESTOR, io_)
+    t.raw_eq(rel, "google/aosp/frameworks/base/core/java")
+  end)
+
+  t.it("keeps the alias form when the real target escapes the base", function()
+    local io_ = {
+      realpath = function()
+        return "/outside/tree/java"
+      end,
+    }
+    local rel = wr.canonical_rel(ANCESTOR .. "/google/aosp/vendor/x/java", ANCESTOR, io_)
+    t.raw_eq(rel, "google/aosp/vendor/x/java", "the injectable alias is not dropped")
+  end)
+
+  t.it("skips a root outside the base in neither form", function()
+    local io_ = {
+      realpath = function()
+        return "/outside/tree/java"
+      end,
+    }
+    local rel = wr.canonical_rel("/outside/tree/other/java", ANCESTOR, io_)
+    t.raw_eq(rel, nil)
+  end)
+
+  t.it("works without an io table (no canonicalization)", function()
+    local rel = wr.canonical_rel(ANCESTOR .. "/google/aosp/frameworks/base", ANCESTOR)
+    t.raw_eq(rel, "google/aosp/frameworks/base")
+  end)
+end)
+
 t.describe("workspace_root: settings rebasing", function()
   t.it("rebases folder-relative sourcePaths against the lifted folder", function()
     local folder = AOSP .. "/frameworks/base"
@@ -130,6 +180,36 @@ t.describe("workspace_root: settings rebasing", function()
       "google/aosp/frameworks/base/services/core",
       "google/aosp/frameworks/wifi",
     })
+  end)
+
+  t.it("canonicalizes alias source roots to the document's real path", function()
+    -- The scope folder is an alias inside the checkout; a module's source
+    -- dir is reached through it. Neovim canonicalizes the buffer name, so
+    -- the LSP document URI uses the real dir. Without canonicalizing here
+    -- the injected source root keeps the alias prefix and jdt.ls infers
+    -- packages from the wrong directory.
+    local folder = AOSP .. "/vendor/device"
+    local alias_prefix = folder .. "/"
+    local real_prefix = ANCESTOR .. "/real/device/"
+    local io_ = {
+      realpath = function(p)
+        return (p:gsub("^" .. alias_prefix, real_prefix))
+      end,
+    }
+    local rel =
+      wr.rebase_source_paths({ "packages/modules/Wifi/service/java" }, folder, ANCESTOR, io_)
+    t.same_list(rel, { "real/device/packages/modules/Wifi/service/java" })
+  end)
+
+  t.it("keeps the alias root when the real target escapes the workspace", function()
+    local folder = AOSP .. "/vendor/escape"
+    local io_ = {
+      realpath = function()
+        return "/outside/tree/module/java"
+      end,
+    }
+    local rel = wr.rebase_source_paths({ "module/java" }, folder, ANCESTOR, io_)
+    t.same_list(rel, { "google/aosp/vendor/escape/module/java" })
   end)
 
   t.it("adds the linked source tree relative to the lifted folder", function()
