@@ -262,6 +262,66 @@ t.describe("resolve_root", function()
     t.raw_eq(ar.resolve_root(seed, aosp, is_dir, is_file), aosp)
   end)
 
+  t.it("lifts a source-only signature directory to its built ancestor", function()
+    ar._reset_memo()
+    -- A REAL dir whose `build` symlink supplies envsetup.sh + build/soong:
+    -- it satisfies the primary signature but has no out/ of its own. The
+    -- build outputs live in the built checkout above it.
+    local outer = "/t/alias"
+    local built = path.join(outer, "google/aosp")
+    local alias = path.join(built, "vendor/device")
+    local dirs = {
+      [path.join(alias, "build/soong")] = true,
+      [path.join(built, "out/soong/.intermediates")] = true,
+    }
+    local files = {
+      [path.join(alias, "build/envsetup.sh")] = true,
+      [path.join(built, ar.INDEX_PROBE)] = true,
+    }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function(p)
+      return files[p] == true
+    end
+    local seed = path.join(alias, "frameworks/base/core/java/A.java")
+    t.raw_eq(ar.detect_aosp_root(seed, is_dir, is_file), alias, "primary signatures the alias")
+    t.raw_eq(ar.is_built(alias, is_dir, is_file), false, "the alias itself has no out")
+    t.raw_eq(ar.resolve_root(seed, alias, is_dir, is_file), built, "lifted to the built ancestor")
+    t.raw_eq(ar.built_ancestor(alias, is_dir, is_file), built, "built_ancestor finds google/aosp")
+  end)
+
+  t.it("a source-only alias never lifts to a built SIBLING", function()
+    ar._reset_memo()
+    local outer = "/t/alias-siblings"
+    local aosp = path.join(outer, "google/aosp")
+    local qssi = path.join(outer, "soc/qssi")
+    local alias = path.join(qssi, "vendor/device") -- source-only, under qssi
+    local dirs = {
+      [path.join(alias, "build/soong")] = true,
+      [path.join(aosp, "out/soong/.intermediates")] = true,
+    }
+    local files = {
+      [path.join(alias, "build/envsetup.sh")] = true,
+      [path.join(aosp, ar.INDEX_PROBE)] = true,
+    }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function(p)
+      return files[p] == true
+    end
+    -- built_ancestor walks only parents, so the built aosp SIBLING is not
+    -- returned; alias has no built ancestor -> nil.
+    t.raw_eq(ar.built_ancestor(alias, is_dir, is_file), nil)
+    local seed = path.join(alias, "x/A.java")
+    t.raw_eq(
+      ar.resolve_root(seed, aosp, is_dir, is_file),
+      aosp,
+      "falls back to cwd, not a sibling lift"
+    )
+  end)
+
   t.it("keeps a built seed root over the cwd's built tree", function()
     ar._reset_memo()
     local outer = "/t/siblings"

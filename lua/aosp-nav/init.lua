@@ -340,6 +340,19 @@ local function linked_root_for(seed)
   for _, root in ipairs(candidates) do
     for _, link in ipairs(links_for_root(root)) do
       if pathutil.is_within(link.target, real) then
+        -- The link owner can itself be a source-only alias directory: a REAL
+        -- dir whose `build`/`frameworks` are symlinks into a built checkout,
+        -- so it satisfies the AOSP signature but owns no out/. Its build
+        -- outputs live in a built CHECKOUT above it (google/aosp). Lift to
+        -- that ancestor so jar scan / jdt.ls use the real tree's out/ instead
+        -- of degrading to source-only. Only ancestors on this owner's own
+        -- path chain are considered, so a sibling checkout is never claimed.
+        if not ar.is_built(root, fs.is_dir, fs.is_file) then
+          local ancestor = ar.built_ancestor(root, fs.is_dir, fs.is_file)
+          if ancestor ~= nil then
+            return ancestor
+          end
+        end
         return root
       end
     end

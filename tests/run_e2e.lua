@@ -367,6 +367,65 @@ t.describe("E2E: setup + java session", function()
     aosp_nav._clear_pinned_folders()
   end)
 
+  t.it("a real alias dir under a built checkout lifts to that built ancestor", function()
+    local fs = require("aosp-nav.infra.fs")
+    local ar = require("aosp-nav.android_root")
+    local aosp_nav = require("aosp-nav")
+    -- Reported layout (distinct from the sibling case above): the alias is a
+    -- REAL directory INSIDE the built checkout. Its `build`/`frameworks` are
+    -- symlinks into a source-only vendor tree, so the alias satisfies the
+    -- primary signature but owns no out/. The ancestor google/aosp is built.
+    local root = "/tmp/aosp-nav-e2e-alias-under-built"
+    local built = root .. "/repo/google/aosp"
+    local alias = built .. "/vendor/device"
+    local vendor = root .. "/vendor/device"
+    sh("rm -rf " .. root)
+    mkdirs(root .. "/repo/.repo")
+    mkdirs(built .. "/out/soong")
+    touch(built .. "/out/soong/module_bp_java_deps.json")
+    mkdirs(vendor .. "/build/soong")
+    touch(vendor .. "/build/envsetup.sh")
+    mkdirs(vendor .. "/frameworks/base/core/java/com/example")
+    local file = vendor .. "/frameworks/base/core/java/com/example/Service.java"
+    touch(file)
+    mkdirs(alias)
+    sh(string.format("ln -s %q %q", vendor .. "/build", alias .. "/build"))
+    sh(string.format("ln -s %q %q", vendor .. "/frameworks", alias .. "/frameworks"))
+    shim.shim.reset_stat_cache()
+
+    local build_link, fw_link = alias .. "/build", alias .. "/frameworks"
+    local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
+    fs.is_symlink = function(p)
+      return p == build_link or p == fw_link or real_is_symlink(p)
+    end
+    fs.realpath = function(p)
+      if p == build_link then
+        return vendor .. "/build"
+      end
+      if p == fw_link then
+        return vendor .. "/frameworks"
+      end
+      if p:find(fw_link .. "/", 1, true) == 1 then
+        return vendor .. "/frameworks" .. p:sub(#fw_link + 1)
+      end
+      return real_realpath(p)
+    end
+
+    shim._cwd = alias -- editor opened in the source-only alias
+    local seed = fw_link .. "/base/core/java/com/example/Service.java"
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+    local got = aosp_nav._root_for(seed)
+    t.raw_eq(got, built, "root lifts from the source-only alias to the built ancestor")
+    t.truthy(ar.is_built(got, fs.is_dir, fs.is_file), "the resolved root carries build outputs")
+
+    fs.is_symlink, fs.realpath = real_is_symlink, real_realpath
+    sh("rm -rf " .. root)
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+  end)
+
   t.it("a vendor doc opened from its real path claims the built sibling checkout", function()
     local fs = require("aosp-nav.infra.fs")
     local ar = require("aosp-nav.android_root")

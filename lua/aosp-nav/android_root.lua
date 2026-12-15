@@ -265,6 +265,28 @@ function M.detect_aosp_root(seed, is_dir, is_file)
   return canonical(r)
 end
 
+---Nearest built checkout on the ANCESTOR chain of `root` (root itself
+---excluded). Walking only parents — never siblings — keeps a built sibling
+---(qssi) from being chosen for a source-only alias under a different tree.
+---This models a source-only directory nested inside a built checkout: e.g.
+---a vendor alias is a REAL directory whose `build` is a symlink into the built
+---checkout above it, so it satisfies the primary signature but has no out/ of
+---its own. Its build outputs live in that built ancestor.
+function M.built_ancestor(root, is_dir, is_file)
+  local p = pathutil.parent(pathutil.normalize(root))
+  while true do
+    if is_built(p, is_dir, is_file) then
+      return p
+    end
+    local parent = pathutil.parent(p)
+    if parent == p then
+      return nil
+    end
+    p = parent
+  end
+end
+local built_ancestor = M.built_ancestor
+
 ---Root a session should actually use for `seed`, with `cwd` (the workspace
 ---folder) as a built-tree fallback.
 ---
@@ -274,6 +296,12 @@ end
 ---ancestor, and every consumer joining `root .. /out/soong/...` silently
 ---degrades to source-only. When the seed's root has no build outputs, prefer
 ---a built root detected from the workspace cwd.
+---
+---A source-only directory can also sit UNDER a built checkout: a vendor alias
+---whose `build` is a symlink satisfies the primary signature but owns no out/.
+---Before the cwd fallback, lift such a root to the nearest BUILT ANCESTOR on
+---its own path chain. This stays inside the seed's tree — a sibling checkout
+---or an unrelated cwd tree is never claimed.
 ---
 ---A seed root that IS built always wins: opening a sibling checkout (qssi)
 ---from an aosp cwd must stay on the sibling, not the cwd's tree. A seed
@@ -286,6 +314,10 @@ function M.resolve_root(seed, cwd, is_dir, is_file)
   end
   if is_built(r_seed, is_dir, is_file) then
     return r_seed
+  end
+  local ancestor = built_ancestor(r_seed, is_dir, is_file)
+  if ancestor ~= nil then
+    return ancestor
   end
   if cwd ~= nil and cwd ~= "" then
     local r_cwd = M.detect_aosp_root(cwd, is_dir, is_file)
