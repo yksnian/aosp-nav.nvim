@@ -365,23 +365,41 @@ local function is_handwritten_java(src)
   return type(src) == "string" and src:sub(-5) == ".java" and src:sub(1, 4) ~= "out/"
 end
 
+---Module dirs inside any injected source root. `by_path` keys are one per
+---module directory (a few thousand) while `by_name` has tens of thousands
+---of entries; the generated-prefix passes only need entries under these dirs.
+local function selected_paths(index, module_dirs)
+  local out = {}
+  if index == nil or module_dirs == nil or #module_dirs == 0 then
+    return out
+  end
+  for p in pairs(index.by_path or {}) do
+    if in_selected_dirs(module_dirs, p) then
+      out[#out + 1] = p
+    end
+  end
+  return out
+end
+
 function M.generated_proto_prefixes(index, module_dirs)
   local out = {}
   if index == nil then
     return out
   end
-  for name, e in pairs(index.by_name) do
-    if in_selected_dirs(module_dirs, e.path) then
-      local has_proto = false
-      for _, src in ipairs(e.proto_srcs or {}) do
-        if type(src) == "string" and src:sub(-6) == ".proto" then
-          has_proto = true
-          break
+  for _, p in ipairs(selected_paths(index, module_dirs)) do
+    for _, name in ipairs(index.by_path[p] or {}) do
+      local e = index.by_name[name]
+      if e then
+        local has_proto = false
+        for _, src in ipairs(e.proto_srcs or {}) do
+          if type(src) == "string" and src:sub(-6) == ".proto" then
+            has_proto = true
+            break
+          end
         end
-      end
-      local handwritten = any_src(e, is_handwritten_java, 4)
-      if has_proto and not handwritten then
-        out[#out + 1] = INTERMEDIATES_PREFIX .. e.path .. "/" .. name .. "/"
+        if has_proto and not any_src(e, is_handwritten_java, 4) then
+          out[#out + 1] = INTERMEDIATES_PREFIX .. e.path .. "/" .. name .. "/"
+        end
       end
     end
   end
@@ -407,44 +425,55 @@ function M.generated_statslog_prefixes(index, module_dirs)
   if index == nil then
     return out
   end
-  local gen_dirs = {}
-  for _, e in pairs(index.by_name) do
-    if in_selected_dirs(module_dirs, e.path) and any_src(e, is_generated_java, 8) then
-      gen_dirs[e.path] = true
+  -- Only the selected module dirs can matter. Work from by_path[path] so
+  -- the three passes visit a handful of modules instead of the whole index.
+  local gen_paths = {}
+  for _, p in ipairs(selected_paths(index, module_dirs)) do
+    for _, name in ipairs(index.by_path[p] or {}) do
+      local e = index.by_name[name]
+      if e and any_src(e, is_generated_java, 8) then
+        gen_paths[#gen_paths + 1] = p
+        break
+      end
     end
   end
-  if next(gen_dirs) == nil then
+  if #gen_paths == 0 then
     return out
   end
 
   local handwritten = {}
-  for name, e in pairs(index.by_name) do
-    if gen_dirs[e.path] and any_src(e, is_handwritten_java, 4) then
-      handwritten[e.path] = handwritten[e.path] or {}
-      handwritten[e.path][name] = true
+  for _, p in ipairs(gen_paths) do
+    handwritten[p] = handwritten[p] or {}
+    for _, name in ipairs(index.by_path[p] or {}) do
+      local e = index.by_name[name]
+      if e and any_src(e, is_handwritten_java, 4) then
+        handwritten[p][name] = true
+      end
     end
   end
 
-  for name, e in pairs(index.by_name) do
-    local siblings = handwritten[e.path]
-    if gen_dirs[e.path] and siblings ~= nil and #(e.jars or {}) > 0 then
-      local pure = not any_src(e, is_handwritten_java, 4)
-      local links_sibling = false
-      if pure then
-        for _, field in ipairs({ e.static_libs, e.dependencies, e.libs }) do
-          for _, dep in ipairs(field or {}) do
-            if siblings[dep] then
-              links_sibling = true
+  for _, p in ipairs(gen_paths) do
+    local siblings = handwritten[p]
+    if siblings ~= nil then
+      for _, name in ipairs(index.by_path[p] or {}) do
+        local e = index.by_name[name]
+        if e and #(e.jars or {}) > 0 and not any_src(e, is_handwritten_java, 4) then
+          local links_sibling = false
+          for _, field in ipairs({ e.static_libs, e.dependencies, e.libs }) do
+            for _, dep in ipairs(field or {}) do
+              if siblings[dep] then
+                links_sibling = true
+                break
+              end
+            end
+            if links_sibling then
               break
             end
           end
           if links_sibling then
-            break
+            out[#out + 1] = INTERMEDIATES_PREFIX .. e.path .. "/" .. name .. "/"
           end
         end
-      end
-      if links_sibling then
-        out[#out + 1] = INTERMEDIATES_PREFIX .. e.path .. "/" .. name .. "/"
       end
     end
   end

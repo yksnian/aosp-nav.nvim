@@ -529,7 +529,23 @@ end
 ---    there; modules declared exactly AT the folder join only in the
 ---    degenerate "nothing below produces a jar" case
 ---Returns module dirs (AOSP-relative, sorted).
+-- auto_modules_for_folder walks by_path_order (tens of thousands of dirs).
+-- The jar plan and the source-path channel call it with IDENTICAL inputs in
+-- the same scan; memoize per index object and hand back a copy so callers
+-- cannot mutate the cached list.
+local auto_modules_memo = setmetatable({}, { __mode = "k" })
+
 function M.auto_modules_for_folder(index, aosp_root, folder, import_exclusions)
+  local memo_key = tostring(folder) .. "\0" .. table.concat(import_exclusions or {}, "\0")
+  local per_index = index ~= nil and auto_modules_memo[index] or nil
+  local cached = per_index and per_index[memo_key]
+  if cached then
+    local copy = {}
+    for i, v in ipairs(cached) do
+      copy[i] = v
+    end
+    return copy
+  end
   local root_window = pathutil.relative(aosp_root, folder) == ""
   local out = {}
   local at_folder = {}
@@ -629,6 +645,17 @@ function M.auto_modules_for_folder(index, aosp_root, folder, import_exclusions)
     end
   end
   table.sort(out)
+  if index ~= nil then
+    if per_index == nil then
+      per_index = {}
+      auto_modules_memo[index] = per_index
+    end
+    local snapshot = {}
+    for i, v in ipairs(out) do
+      snapshot[i] = v
+    end
+    per_index[memo_key] = snapshot
+  end
   return out
 end
 
@@ -750,6 +777,9 @@ end
 function M._reset_cache()
   for k in pairs(index_cache) do
     index_cache[k] = nil
+  end
+  for k in pairs(auto_modules_memo) do
+    auto_modules_memo[k] = nil
   end
 end
 
