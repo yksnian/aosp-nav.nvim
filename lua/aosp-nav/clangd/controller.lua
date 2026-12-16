@@ -41,6 +41,15 @@ function M.is_native_cmd(fn)
   return native_wrappers[fn] == true
 end
 
+---Filetypes the C/C++ FileType handler is wired to. Shared with init.lua's
+---autocmd patterns and restart()'s doautocmd replay so all three agree.
+M.CPP_FILETYPES = { "c", "cpp", "objc", "objcpp", "cuda" }
+
+local CPP_FT = {}
+for _, ft in ipairs(M.CPP_FILETYPES) do
+  CPP_FT[ft] = true
+end
+
 M.CPP_EXTS = {
   [".c"] = true,
   [".cc"] = true,
@@ -530,7 +539,7 @@ local function schedule_restart(root)
       for _, buf in ipairs(vim.api.nvim_list_bufs()) do
         if vim.api.nvim_buf_is_valid(buf) then
           local ft = vim.bo[buf].filetype
-          if ft == "c" or ft == "cpp" or ft == "objc" then
+          if CPP_FT[ft] then
             vim.api.nvim_buf_call(buf, function()
               vim.cmd("silent! doautocmd FileType " .. ft)
             end)
@@ -697,11 +706,16 @@ function M.on_file(file)
       if info then
         local compiler = info.compiler or (cc_deps.is_c_file(file) and "clang" or "clang++")
         local entry = cdb.build_entry(root, file, info.args, compiler)
-        local r = cdb.ensure_entry(cdb_file, entry)
-        if r then
-          st.entries = r.count
+        -- A damaged CDB must not abort the whole FileType handler (args
+        -- re-application below still has to run). read_cdb self-heals, but
+        -- an unwritable directory can still fail the atomic rename.
+        local ok_cdb, r_or_err = pcall(cdb.ensure_entry, cdb_file, entry)
+        if not ok_cdb then
+          log("cdb entry write failed for " .. file .. ": " .. tostring(r_or_err))
+        elseif r_or_err then
+          st.entries = r_or_err.count
           st.module = info.module
-          if r.changed then
+          if r_or_err.changed then
             log(
               string.format(
                 "entry %s%s: %d flags for %s (%d total)",
@@ -709,7 +723,7 @@ function M.on_file(file)
                 info.module and (" (" .. info.module .. ")") or "",
                 #info.args,
                 file,
-                r.count
+                r_or_err.count
               )
             )
           end

@@ -458,6 +458,46 @@ t.describe("state corruption handling", function()
     end)
   end)
 
+  t.it("uses the C decoder when vim.json is available", function()
+    local dir = tmpdir("-cdecoder")
+    local saved_vim = _G.vim
+    local calls = 0
+    _G.vim = {
+      json = {
+        decode = function(s, opts)
+          calls = calls + 1
+          t.raw_eq(opts.luanil.object, true)
+          local v = json.decode(s)
+          -- emulate luanil: object nulls become absent fields
+          if type(v) == "table" then
+            for k, val in pairs(v) do
+              if json.is_null(val) then
+                v[k] = nil
+              end
+            end
+          end
+          return v
+        end,
+      },
+    }
+    local ok, err = pcall(function()
+      local f = io.open(dir .. "/global.json", "w")
+      f:write('{"own_clangd_args":["--x=1"],"crash_prompted_at":null}')
+      f:close()
+      local s = mod.Store.new(dir)
+      local g, g_err = s:global_load()
+      t.raw_eq(g_err, nil)
+      t.same_list(g.own_clangd_args, { "--x=1" })
+      t.raw_eq(g.crash_prompted_at, nil, "null is treated as an absent field")
+    end)
+    _G.vim = saved_vim
+    os.execute("rm -rf '" .. dir .. "'")
+    if not ok then
+      error(err)
+    end
+    t.raw_eq(calls, 1, "the C decoder was used")
+  end)
+
   t.it("accepts valid shapes and ignores unknown fields", function()
     local dir = tmpdir("-schema-ok")
     local s = mod.Store.new(dir)
@@ -474,5 +514,115 @@ t.describe("state corruption handling", function()
     t.raw_eq(g.future_field.a, 1)
     t.truthy(json.is_null(g.build_mtime_ms))
     os.execute("rm -rf '" .. dir .. "'")
+  end)
+end)
+
+t.describe("state Store decode cache", function()
+  t.it("serves reads from memory until the file stamp changes", function()
+    local s = setup_store()
+    local root = "/aosp"
+    local saved_vim = _G.vim
+    local stamp = { sec = 100, size = 1 }
+    -- Real luv reports a size; that is what enables the process-level cache.
+    _G.vim = {
+      uv = {
+        fs_stat = function()
+          return { type = "file", mtime = { sec = stamp.sec, nsec = 0 }, size = stamp.size }
+        end,
+      },
+    }
+    local ok, err = pcall(function()
+      s:save(root, { source_root_modules = { "a" } })
+      t.same_list(s:load(root).source_root_modules, { "a" })
+      local f = io.open(s:state_file(root), "w")
+      f:write('{"source_root_modules":["b"]}')
+      f:close()
+      t.same_list(s:load(root).source_root_modules, { "a" }, "same stamp keeps the cached value")
+      stamp.sec, stamp.size = 101, 2 -- another process wrote the file
+      t.same_list(s:load(root).source_root_modules, { "b" })
+      s:save(root, { source_root_modules = { "c" } })
+      t.same_list(s:load(root).source_root_modules, { "c" }, "a store write invalidates it")
+    end)
+    _G.vim = saved_vim
+    os.execute("rm -rf '" .. tmp .. "'")
+    if not ok then
+      error(err)
+    end
+  end)
+end)
+
+t.describe("state Store scope settings", function()
+  local function count_files(s, root, scopes)
+    local n = 0
+    for _, sc in ipairs(scopes) do
+      local f = io.open(s:settings_file(root, sc), "r")
+      if f then
+        f:close()
+        n = n + 1
+      end
+    end
+    return n
+  end
+
+  t.it("keeps one fragment per scope, caps the set and clears with the cache", function()
+    local s = setup_store()
+    local root = "/aosp"
+    local scopes = {}
+    for i = 1, 12 do
+      scopes[i] = "scope-" .. i
+    end
+    -- the legacy single-file cache is dropped on the first scope write
+    s:write_settings(root, { key = "old", entries = {} })
+    local legacy = io.open(s:settings_file(root), "r")
+    t.truthy(legacy ~= nil)
+    if legacy then
+      legacy:close()
+    end
+    for i, sc in ipairs(scopes) do
+      s:write_settings(root, { key = "base", scope = sc, settings = { n = i } }, sc)
+    end
+    t.raw_eq(io.open(s:settings_file(root), "r"), nil, "legacy MRU file removed")
+    t.truthy(s:settings_file(root, "scope-1") ~= s:settings_file(root, "scope-2"))
+    t.raw_eq(count_files(s, root, scopes), 8, "scope files are capped")
+
+    local kept = nil
+    for _, sc in ipairs(scopes) do
+      local f = io.open(s:settings_file(root, sc), "r")
+      if f then
+        f:close()
+        kept = sc
+        break
+      end
+    end
+    local c = s:read_settings(root, kept)
+    t.raw_eq(c.key, "base")
+    t.raw_eq(c.scope, kept)
+    t.truthy(type(c.settings) == "table", "one scope carries one fragment")
+
+    s:remove_cache(root)
+    t.raw_eq(count_files(s, root, scopes), 0, "forced rescan drops every scope fragment")
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
+
+  t.it("migrates the legacy MRU into warm scope files", function()
+    local s = setup_store()
+    local root = "/aosp"
+    s:write_settings(root, {
+      key = "base",
+      entries = {
+        { scope = "s1", settings = { n = 1 } },
+        { scope = "s2", settings = { n = 2 } },
+        { scope = "s3", settings = { n = 3 } },
+      },
+    })
+    s:write_settings(root, { key = "base", scope = "s4", settings = { n = 4 } }, "s4")
+    t.raw_eq(io.open(s:settings_file(root), "r"), nil, "legacy file removed")
+    for _, sc in ipairs({ "s1", "s2", "s3", "s4" }) do
+      local c = s:read_settings(root, sc)
+      t.raw_eq(c.key, "base")
+      t.raw_eq(c.scope, sc)
+      t.truthy(type(c.settings) == "table", sc .. " stayed warm after the upgrade")
+    end
+    os.execute("rm -rf '" .. tmp .. "'")
   end)
 end)

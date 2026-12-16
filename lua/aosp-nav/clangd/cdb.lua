@@ -11,6 +11,7 @@
 -- small files); atomic write via tmp + os.rename.
 
 local json = require("aosp-nav.infra.json")
+local fs = require("aosp-nav.infra.fs")
 local pathutil = require("aosp-nav.util.path")
 
 local M = {}
@@ -59,7 +60,9 @@ function M.upsert_entry(entries, entry)
   return { entries = next_t, changed = true }
 end
 
----Read a CDB; missing or malformed files count as empty (we own this file).
+---Read a CDB; missing, malformed or non-array files count as empty (we own
+---this file). A valid-but-non-array JSON such as `42` must NOT be returned:
+---upsert_entry's ipairs() would throw and abort the whole cpp FileType handler.
 function M.read_cdb(file)
   local f = io.open(file, "r")
   if not f then
@@ -67,14 +70,9 @@ function M.read_cdb(file)
   end
   local content = f:read("*a")
   f:close()
-  local parsed, err = json.decode(content)
-  if parsed == nil or type(parsed) ~= "table" or #parsed == 0 then
-    -- an empty table decoded from "[]" has #parsed == 0 and is valid;
-    -- malformed content returns nil
-    if parsed == nil then
-      return {}
-    end
-    return parsed
+  local parsed = json.decode(content)
+  if type(parsed) ~= "table" or json.is_null(parsed) then
+    return {}
   end
   return parsed
 end
@@ -99,8 +97,7 @@ end
 
 local function write_file_atomic(file, content)
   local dir = pathutil.parent(file)
-  local tmp =
-    string.format("%s.%d.%s.tmp", file, (os.time() % 1000000), tostring(math.random(100000)))
+  local tmp = file .. "." .. fs.unique_suffix() .. ".tmp"
   local f = io.open(tmp, "w")
   if not f then
     mkdir_p(dir)

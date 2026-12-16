@@ -21,6 +21,7 @@
 
 local json = require("aosp-nav.infra.json")
 local hash = require("aosp-nav.infra.hash")
+local fs = require("aosp-nav.infra.fs")
 local pathutil = require("aosp-nav.util.path")
 
 local M = {}
@@ -66,10 +67,15 @@ function Store:cache_file(root)
   return pathutil.join(self:root_dir(root), "jars.json")
 end
 
----The per-root start-settings cache. Small: only the derived `java` settings
----fragment, not the index it was computed from (see session.cached_java_settings).
-function Store:settings_file(root)
-  return pathutil.join(self:root_dir(root), "start-settings.json")
+---The per-root start-settings cache: one file PER SCOPE, so a warm scope
+---reads ~100 KB instead of the single 8-scope MRU file (~1 MB). Passing no
+---scope keeps the legacy single-file path (compat / tests).
+function Store:settings_file(root, scope)
+  local dir = self:root_dir(root)
+  if scope ~= nil and scope ~= "" then
+    return pathutil.join(dir, "start-settings-" .. hash.djb2(scope) .. ".json")
+  end
+  return pathutil.join(dir, "start-settings.json")
 end
 
 ---Compact derived soong index cache (see jar/index_cache.lua).
@@ -90,7 +96,17 @@ end
 local function default_list(dir)
   local uv = type(vim) == "table" and (vim.uv or vim.loop) or nil
   if uv == nil or uv.fs_scandir == nil then
-    return {}
+    -- plain-Lua callers (unit tests / migration harness): the same shell
+    -- fallback default_remove_dir uses. Neovim always has luv.
+    local out = {}
+    local p = io.popen("ls -1 '" .. dir:gsub("'", "'\\''") .. "' 2>/dev/null")
+    if p then
+      for name in p:lines() do
+        out[#out + 1] = name
+      end
+      p:close()
+    end
+    return out
   end
   local h = uv.fs_scandir(dir)
   if not h then
@@ -233,6 +249,22 @@ local SCHEMAS = {
   }),
 }
 
+---Decode a persisted document. Neovim's vim.json is a C decoder (~10x faster
+---than the pure-Lua fallback); the latter stays for plain-Lua callers/tests.
+---`luanil` turns JSON null into nil, which is what the schema checks already
+---treat as "field absent". A nil result (e.g. a top-level `null`) falls back
+---to the pure decoder so both paths agree on the json.null sentinel and on
+---what counts as corrupt.
+local function decode_json(content)
+  if type(vim) == "table" and vim.json and vim.json.decode then
+    local ok, v = pcall(vim.json.decode, content, { luanil = { object = true, array = true } })
+    if ok and v ~= nil then
+      return v
+    end
+  end
+  return json.decode(content)
+end
+
 ---Read a JSON file. Returns `value, err`: `err == nil` means the file was
 ---absent or valid; a non-nil err means the file EXISTS but is unreadable or
 ---corrupt. Callers must not turn that into an empty table and save over it.
@@ -247,7 +279,7 @@ local function read_json_file(file, kind)
   if content == nil or not closed then
     return nil, "cannot read " .. file .. ": " .. tostring(read_err)
   end
-  local v, err = json.decode(content)
+  local v, err = decode_json(content)
   if v == nil then
     return nil, err or ("invalid JSON in " .. file)
   end
@@ -285,6 +317,48 @@ local function backup_corrupt_file(file)
   return backup
 end
 
+-- Process-level decode cache: file -> { stamp, value }. A stamp comes from
+-- the host's stat (mtime + size); a real luv stat always carries size, while
+-- the pure-Lua test shim does not, so those callers keep the old verbatim
+-- disk reads. Every write/remove invalidates the entry, and a stamp change
+-- (another nvim process wrote the file) misses automatically.
+local read_cache = {}
+
+local function file_stamp(file)
+  local uv = type(vim) == "table" and (vim.uv or vim.loop) or nil
+  if uv == nil or type(uv.fs_stat) ~= "function" then
+    return nil
+  end
+  local ok, st = pcall(uv.fs_stat, file)
+  if not ok or type(st) ~= "table" or type(st.size) ~= "number" or type(st.mtime) ~= "table" then
+    return nil
+  end
+  return tostring(st.mtime.sec) .. ":" .. tostring(st.mtime.nsec) .. ":" .. tostring(st.size)
+end
+
+local function invalidate(file)
+  read_cache[file] = nil
+end
+
+---Read + shape-check with the process cache. `err` keeps the same contract
+---as read_json_file: a non-nil err means an existing corrupt file.
+local function cached_read(file, kind)
+  local stamp = file_stamp(file)
+  local hit = stamp and read_cache[file]
+  if hit and hit.stamp == stamp then
+    return hit.value, nil
+  end
+  local v, err = read_json_file(file, kind)
+  if err then
+    invalidate(file)
+    return nil, err
+  end
+  if stamp then
+    read_cache[file] = { stamp = stamp, value = v }
+  end
+  return v, nil
+end
+
 local function report_corrupt_file(file, err)
   local backup = backup_corrupt_file(file)
   local msg = string.format(
@@ -311,10 +385,10 @@ end
 ---state intact — a partial file must never be promoted over good state.
 local function write_raw_file(file, encoded)
   local dir = pathutil.parent(file)
-  -- 唯一性: 秒级时间戳在两个 nvim 同秒写同一 root 时会撞名, 交错写坏缓存。
-  -- 表地址在同一进程内唯一, 跨进程由 os.time/os.clock 组合区分。
-  local uniq = tostring({}):match("0x(%x+)") or tostring(os.clock()):gsub("%.", "")
-  local tmp = file .. "." .. tostring(os.time() % 1000000) .. "." .. uniq .. ".tmp"
+  -- hrtime + pid + table address: two nvim processes writing the same root
+  -- in the same second must never share a tmp path (interleaved bytes would
+  -- be promoted by the rename).
+  local tmp = file .. "." .. fs.unique_suffix() .. ".tmp"
   local f = io.open(tmp, "w")
   if not f then
     mkdir_p(dir)
@@ -334,6 +408,7 @@ local function write_raw_file(file, encoded)
     os.remove(tmp)
     return nil, tostring(err)
   end
+  invalidate(file)
   return true
 end
 
@@ -352,7 +427,7 @@ end
 ---is not an error.
 function Store:load(root)
   local file = self:state_file(root)
-  local v, err = read_json_file(file, "state")
+  local v, err = cached_read(file, "state")
   if err then
     report_corrupt_file(file, err)
     return {}, err
@@ -385,6 +460,9 @@ function Store:clear(root)
   os.remove(self:state_file(root))
   os.remove(self:settings_file(root))
   os.remove(self:index_file(root))
+  self:remove_scope_settings(root)
+  invalidate(self:state_file(root))
+  invalidate(self:settings_file(root))
 end
 
 ---List every per-checkout folder name (aosp-<djb2>) under the store base.
@@ -420,7 +498,7 @@ end
 ---Same corruption contract as load(): `state, err`.
 function Store:global_load()
   local file = pathutil.join(self.base, "global.json")
-  local v, err = read_json_file(file, "global")
+  local v, err = cached_read(file, "global")
   if err then
     report_corrupt_file(file, err)
     return {}, err
@@ -450,7 +528,7 @@ end
 ---and reported; callers see nil and fall back to a rescan.
 function Store:read_cache(root)
   local file = self:cache_file(root)
-  local v, err = read_json_file(file, "cache")
+  local v, err = cached_read(file, "cache")
   if err then
     report_corrupt_file(file, err)
     return nil, err
@@ -472,7 +550,7 @@ function Store:segments_file(root, key)
 end
 
 function Store:read_segments(root, key)
-  local v, err = read_json_file(self:segments_file(root, key))
+  local v, err = cached_read(self:segments_file(root, key))
   if err then
     return nil, err
   end
@@ -487,22 +565,109 @@ function Store:write_segments(root, key, payload)
   return write_json_file(self:segments_file(root, key), payload)
 end
 
----Read the cached start-settings fragment (raw table, or nil). Kept separate
----from the jar cache so a forced jar rescan never loses the fragment, and so
----a corrupt file cannot invalidate the jar list.
-function Store:read_settings(root)
-  local v, err = read_json_file(self:settings_file(root))
+---Scope files hold one fragment each; keep the newest few so moving between
+---subtrees cannot grow the cache directory indefinitely.
+local SCOPE_SETTINGS_LIMIT = 8
+
+local function scope_settings_files(root_dir)
+  local out = {}
+  for _, name in ipairs(default_list(root_dir)) do
+    if name:match("^start%-settings%-[0-9a-f]+%.json$") then
+      out[#out + 1] = pathutil.join(root_dir, name)
+    end
+  end
+  return out
+end
+
+local function file_mtime(path)
+  local uv = type(vim) == "table" and (vim.uv or vim.loop) or nil
+  if uv == nil or type(uv.fs_stat) ~= "function" then
+    return 0
+  end
+  local ok, st = pcall(uv.fs_stat, path)
+  if ok and type(st) == "table" and type(st.mtime) == "table" then
+    return st.mtime.sec or 0
+  end
+  return 0
+end
+
+local function prune_scope_settings(root_dir)
+  local files = scope_settings_files(root_dir)
+  if #files <= SCOPE_SETTINGS_LIMIT then
+    return
+  end
+  table.sort(files, function(a, b)
+    return file_mtime(a) > file_mtime(b)
+  end)
+  for i = SCOPE_SETTINGS_LIMIT + 1, #files do
+    os.remove(files[i])
+    invalidate(files[i])
+  end
+end
+
+function Store:remove_scope_settings(root)
+  for _, file in ipairs(scope_settings_files(self:root_dir(root))) do
+    os.remove(file)
+    invalidate(file)
+  end
+end
+
+---Read the cached start-settings fragment for one scope (raw table, or nil).
+---Kept separate from the jar cache so a forced jar rescan never loses the
+---fragment, and a corrupt file cannot invalidate the jar list.
+function Store:read_settings(root, scope)
+  local file = self:settings_file(root, scope)
+  local v, err = cached_read(file)
   if err then
-    report_corrupt_file(self:settings_file(root), err)
+    report_corrupt_file(file, err)
     return nil, err
   end
   return v
 end
 
----Atomically write the cached start-settings fragment.
-function Store:write_settings(root, value)
+---Split the legacy 8-scope MRU document into one file per scope. Dropping
+---it outright made every historic scope cold after an upgrade: opening a
+---recent file from another subtree then paid a fresh synchronous derivation.
+---The key is carried over so a stamp change still invalidates the fragment.
+function Store:migrate_legacy_settings(root)
+  local legacy = self:settings_file(root)
+  local f = io.open(legacy, "r")
+  if not f then
+    return 0
+  end
+  f:close()
+  local v = read_json_file(legacy)
+  local moved = 0
+  if type(v) == "table" and type(v.entries) == "table" then
+    for _, e in ipairs(v.entries) do
+      if type(e) == "table" and type(e.scope) == "string" and type(e.settings) == "table" then
+        local target = self:settings_file(root, e.scope)
+        local exists = io.open(target, "r")
+        if not exists then
+          if write_json_file(target, { key = v.key, scope = e.scope, settings = e.settings }) then
+            moved = moved + 1
+          end
+        else
+          exists:close()
+        end
+      end
+    end
+  end
+  os.remove(legacy)
+  invalidate(legacy)
+  return moved
+end
+
+---Atomically write the cached start-settings fragment for one scope.
+function Store:write_settings(root, value, scope)
   self:ensure_dir()
-  return write_json_file(self:settings_file(root), value)
+  local file = self:settings_file(root, scope)
+  local ok, err = write_json_file(file, value)
+  if ok and scope ~= nil and scope ~= "" then
+    self:migrate_legacy_settings(root)
+    prune_scope_settings(self:root_dir(root))
+  end
+  return ok, err
 end
 
 ---Raw compact index cache (large text, never JSON). A rebuild changes the
@@ -528,6 +693,9 @@ end
 function Store:remove_cache(root)
   os.remove(self:cache_file(root))
   os.remove(self:settings_file(root))
+  self:remove_scope_settings(root)
+  invalidate(self:cache_file(root))
+  invalidate(self:settings_file(root))
 end
 
 ---One-time migration from the legacy single-directory layout

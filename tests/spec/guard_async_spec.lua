@@ -508,3 +508,27 @@ t.describe("guard_attach.prewarm", function()
     t.eq(opts.scans, 1)
   end)
 end)
+
+t.describe("guard writes", function()
+  t.it("a warm, unchanged scope does not rewrite global.json", function()
+    local store = warm_store({ ROOT .. "/legacy" })
+    local saves = 0
+    local real_save = store.global_save
+    store.global_save = function(self, g)
+      saves = saves + 1
+      return real_save(self, g)
+    end
+    local detect = function()
+      return true
+    end
+    guard.guard(store, detect, nil, { folders = { ROOT } })
+    guard.guard(store, detect, nil, { folders = { ROOT } })
+    t.raw_eq(saves, 0, "no decode/encode/write on a warm steady-state pass")
+
+    -- A genuinely new pending clean is still persisted.
+    store.g.guard_cache[ROOT].blockers = { ROOT .. "/new/.project" }
+    store.g.guard_exclusions[ROOT] = { ROOT .. "/legacy", ROOT .. "/new/\\.project" }
+    guard.guard(store, detect, nil, { folders = { ROOT } })
+    t.truthy(saves >= 1, "a real state change still reaches disk")
+  end)
+end)

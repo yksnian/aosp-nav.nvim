@@ -202,6 +202,32 @@ end
 
 -- ------------------------------------------------------------ encoding --
 
+---Suffix for atomic-write temp files. Two nvim processes must never pick the
+---same tmp path in the same second: luv's hrtime is nanosecond-resolution,
+---and the pid separates identical ticks. Plain-Lua runs fall back to clock +
+---table address (the fake uv in test shims has no hrtime).
+local unique_seq = 0
+function M.unique_suffix()
+  unique_seq = unique_seq + 1
+  local uv_ = nil
+  pcall(function()
+    uv_ = uv()
+  end)
+  local tick = (uv_ and uv_.hrtime and uv_.hrtime()) or (os.clock() * 1e9)
+  local pid = 0
+  if type(vim) == "table" and vim.fn and vim.fn.getpid then
+    pid = vim.fn.getpid() or 0
+  end
+  local addr = tostring({}):match("0x(%x+)") or tostring(os.clock()):gsub("%.", "")
+  return tostring(math.floor(tonumber(tick) or 0))
+    .. "-"
+    .. tostring(pid)
+    .. "-"
+    .. addr
+    .. "-"
+    .. tostring(unique_seq)
+end
+
 M.json_encode = json.encode
 
 ---Atomic write via tmp + rename (used by state/cache writers that need

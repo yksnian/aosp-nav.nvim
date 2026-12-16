@@ -1048,7 +1048,6 @@ end
 -- Version of the derived start-settings fragment stored on disk. Bump when
 -- build_settings() changes shape so old fragments are never replayed.
 local SETTINGS_CACHE_VERSION = 1
-local SETTINGS_CACHE_SCOPES = 8
 
 local function sorted_copy(list)
   local out = {}
@@ -1104,6 +1103,9 @@ local function settings_scope_key(root, folder, modules)
 end
 
 ---Read the derived fragment for one scope, written by a previous session.
+---One file per scope: a warm scope reads only its own ~100 KB fragment, not
+---the whole 8-scope MRU document. The store's process cache keeps a repeated
+---lookup inside one nvim from decoding even that file again.
 local function cached_start_settings(root, base, scope)
   if base == nil or scope == nil or not S.deps or not S.deps.store then
     return nil
@@ -1112,40 +1114,36 @@ local function cached_start_settings(root, base, scope)
   if type(store.read_settings) ~= "function" then
     return nil
   end
-  local ok, c = pcall(store.read_settings, store, root)
-  if not ok or type(c) ~= "table" or c.key ~= base or type(c.entries) ~= "table" then
+  local ok, c = pcall(store.read_settings, store, root, scope)
+  if
+    not ok
+    or type(c) ~= "table"
+    or c.key ~= base
+    or c.scope ~= scope
+    or type(c.settings) ~= "table"
+  then
     return nil
   end
-  for _, e in ipairs(c.entries) do
-    if type(e) == "table" and e.scope == scope and type(e.settings) == "table" then
-      return e.settings
-    end
-  end
-  return nil
+  return c.settings
 end
 
----Merge one derived fragment into the per-root scope cache (MRU, capped).
+---Persist one derived fragment. No read-modify-write: the store prunes old
+---scope files itself, so writing never re-encodes every other scope.
 local function save_start_settings(root, base, scope, settings)
   if base == nil or scope == nil or not S.deps or not S.deps.store then
     return
   end
   local store = S.deps.store
-  if type(store.write_settings) ~= "function" or type(store.read_settings) ~= "function" then
+  if type(store.write_settings) ~= "function" then
     return
   end
-  pcall(function()
-    local ok, c = pcall(store.read_settings, store, root)
-    local entries = {}
-    if ok and type(c) == "table" and c.key == base and type(c.entries) == "table" then
-      for _, e in ipairs(c.entries) do
-        if type(e) == "table" and e.scope ~= scope and #entries < SETTINGS_CACHE_SCOPES - 1 then
-          entries[#entries + 1] = e
-        end
-      end
-    end
-    table.insert(entries, 1, { scope = scope, settings = settings })
-    store:write_settings(root, { key = base, entries = entries })
-  end)
+  pcall(
+    store.write_settings,
+    store,
+    root,
+    { key = base, scope = scope, settings = settings },
+    scope
+  )
 end
 
 ---Compact-index disk IO for one root (see jar/index_cache). Plain-Lua
