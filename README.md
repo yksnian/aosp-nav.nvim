@@ -126,6 +126,60 @@ The statusline shows `AOSP:src`. After a full build of the tree, re-enter an AOS
 - **C/C++**: clangd picks up compile flags from the build, falling back to `Android.bp`. The checkout's prebuilt clangd is preferred; a debounced restart keeps argv in sync.
 - **Kotlin**: on by default. A small support file and a pinned language server keep it responsive on large trees; disable with `kotlin = { enabled = false }`.
 
+### Compilation database (`SOONG_GEN_COMPDB=1`)
+
+The `:Aosp` panel row `cpp origin` shows which tier supplies clangd's flags:
+
+| origin | When | Notes |
+| ------ | ---- | ----- |
+| `compdb` | `out/soong/development/ide/compdb/compile_commands.json` exists | used directly; most precise per-file flags, including generated AIDL/proto header dirs |
+| `cc_deps` | `out/soong/module_bp_cc_deps.json` exists (any ordinary build) | plugin extracts the owning module's flags into its own CDB under `stdpath("cache")`; **no `SOONG_GEN_COMPDB` needed** |
+| `bp` | neither exists | heuristic fallback from the nearest `Android.bp` |
+
+`cc_deps` only knows source-tree flags. Generated headers (AIDL/proto stubs, e.g. `android/net/InterfaceConfigurationParcel.h`) have no include dir there, so clangd can report `In included file: ... file not found` even when `gd` into a source-tree header works — the jump resolves one include, diagnostics parse the whole include graph. The generated header must also exist on disk: building the AIDL/proto target is required before any include path can help. The panel shows this limitation as `cpp generated headers`.
+
+To generate the optional, most precise `compdb` tier:
+
+1. Set up the build environment:
+
+```sh
+cd /path/to/android   # your AOSP checkout
+source build/envsetup.sh
+lunch <target>        # e.g. lunch aosp_arm64-eng
+```
+
+2. Enable compdb generation before building:
+
+```sh
+export SOONG_GEN_COMPDB=1
+# optional: readable (pretty-printed) JSON
+export SOONG_GEN_COMPDB_DEBUG=1
+# optional: output directory; $(pwd) means the checkout root
+export SOONG_LINK_COMPDB_TO=$(pwd)
+```
+
+3. Build, e.g. `mm` in a module directory, or `make -j8` for the whole tree.
+
+The file usually lands at `out/soong/development/ide/compdb/compile_commands.json`. aosp-nav points clangd at that directory automatically when it appears (re-probed on every C/C++ file event), so no symlink is needed. A symlink at the checkout root is only for other tools that search upward for `compile_commands.json`:
+
+```sh
+ln -sf out/soong/development/ide/compdb/compile_commands.json .
+```
+
+Optional `~/.bashrc` helper that adds the vars to a normal build:
+
+```sh
+function make_ex() {
+  SOONG_GEN_COMPDB=1 SOONG_GEN_COMPDB_DEBUG=1 make "$@"
+  if [ -f out/soong/development/ide/compdb/compile_commands.json ]; then
+    ln -sf out/soong/development/ide/compdb/compile_commands.json .
+    echo "compile_commands.json is ready"
+  fi
+}
+```
+
+After `source ~/.bashrc`, use `make_ex -j8` when you want a compdb; `lunch` stays the same.
+
 ## Troubleshooting
 
 Run `:Aosp` first — it shows what is active and what to fix.

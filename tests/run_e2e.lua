@@ -1736,6 +1736,19 @@ t.describe("E2E: eclipse guard + commands", function()
       text:find("SOONG_GEN_COMPDB=1 nothing", 1, true),
       "compdb hint must not carry the stray 'nothing' suffix"
     )
+    t.truthy(
+      text:find("cc_deps tier has no AIDL/proto output dirs", 1, true),
+      "the generated-header row names the tier and the limitation"
+    )
+    t.truthy(
+      text:find("use soong compdb (SOONG_GEN_COMPDB=1)", 1, true),
+      "the next step is in the action column"
+    )
+    t.falsy(text:find("android/net/INetd.h", 1, true), "no tree-specific header in the panel")
+    t.truthy(
+      diagnostics.render(lines, true):find("AIDL interface stubs", 1, true),
+      "the expanded explanation is generic"
+    )
 
     -- clangd's native cmd is a function (aosp-nav rewrites argv at spawn),
     -- not a table. An attached clangd must NOT be reported as "not attached".

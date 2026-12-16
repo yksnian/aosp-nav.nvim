@@ -587,10 +587,13 @@ function M.collect(D)
     row(
       nil,
       "cpp generated headers",
-      "no AIDL/protobuf output dirs; android/net/INetd.h errors expected until compdb "
-        .. "(SOONG_GEN_COMPDB=1)",
-      nil,
-      "C/C++"
+      "cc_deps tier has no AIDL/proto output dirs; clangd may flag generated headers as missing",
+      "use soong compdb (SOONG_GEN_COMPDB=1)",
+      "C/C++",
+      "cc_deps flags describe source files only, so generated headers (e.g. AIDL interface stubs) "
+        .. "have no include path here. Missing-header diagnostics and failed jumps into generated "
+        .. "code are expected in this tier. Build with SOONG_GEN_COMPDB=1; when a compdb appears, "
+        .. "aosp-nav switches to it and these errors go away."
     )
   end
 
