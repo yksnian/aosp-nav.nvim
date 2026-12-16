@@ -125,6 +125,60 @@ require("aosp-nav").setup({
 - **C/C++**：clangd 从构建产物拿编译参数，缺失时回退到 `Android.bp`；优先使用树内预编译版。
 - **Kotlin**：默认开启；小型支持文件与固定版本的语言服务器保证大树上的响应速度。用 `kotlin = { enabled = false }` 关闭。
 
+### 编译数据库（`SOONG_GEN_COMPDB=1`）
+
+`:Aosp` 面板的 `cpp origin` 一行显示 clangd 当前使用哪一档编译参数：
+
+| 档位 | 条件 | 说明 |
+| ---- | ---- | ---- |
+| `compdb` | 存在 `out/soong/development/ide/compdb/compile_commands.json` | 直接使用；逐文件旗标最精确，包含 AIDL/proto 生成头的目录 |
+| `cc_deps` | 存在 `out/soong/module_bp_cc_deps.json`（普通编译即产生） | 插件按模块段提取旗标写入 `stdpath("cache")` 下自管的 CDB；**无需 `SOONG_GEN_COMPDB`** |
+| `bp` | 两者都没有 | 用最近的 `Android.bp` 做近似推导 |
+
+`cc_deps` 只有源码树里的旗标。AIDL/proto 生成的头文件（例如 `android/net/InterfaceConfigurationParcel.h`）在这一档没有 include 路径，所以即使 `gd` 能跳到源码树里的头文件，clangd 仍可能报 `In included file: ... file not found`：跳转只解析当前文件的一层 include，诊断会递归解析整个包含链。面板里对应的提示行是 `cpp generated headers`。注意生成头本身必须先被编译出来（构建对应 AIDL/proto 目标），否则加任何 include 路径都没用。
+
+生成可选的、最精确的 `compdb` 档：
+
+1. 先配置构建环境：
+
+```sh
+cd /path/to/android   # 你的 AOSP 根目录
+source build/envsetup.sh
+lunch <target>        # 例如 lunch aosp_arm64-eng
+```
+
+2. 编译前打开 compdb 生成：
+
+```sh
+export SOONG_GEN_COMPDB=1
+# 可选：生成便于阅读的 JSON
+export SOONG_GEN_COMPDB_DEBUG=1
+# 可选：指定输出目录；$(pwd) 表示当前目录
+export SOONG_LINK_COMPDB_TO=$(pwd)
+```
+
+3. 编译，例如在模块目录里 `mm`，或整树 `make -j8`。
+
+产物一般在 `out/soong/development/ide/compdb/compile_commands.json`。插件检测到后会自动让 clangd 指向该目录（每次打开 C/C++ 文件都会重新探测），不需要软链接；树根软链接只为其他会向上搜索 `compile_commands.json` 的工具准备：
+
+```sh
+ln -sf out/soong/development/ide/compdb/compile_commands.json .
+```
+
+可选的 `~/.bashrc` 封装，把变量加到普通编译命令上：
+
+```sh
+function make_ex() {
+  SOONG_GEN_COMPDB=1 SOONG_GEN_COMPDB_DEBUG=1 make "$@"
+  if [ -f out/soong/development/ide/compdb/compile_commands.json ]; then
+    ln -sf out/soong/development/ide/compdb/compile_commands.json .
+    echo "compile_commands.json is ready"
+  fi
+}
+```
+
+执行 `source ~/.bashrc` 后，需要 compdb 时用 `make_ex -j8`；`lunch` 不变。
+
 ## 故障排查
 
 先运行 `:Aosp` —— 面板会显示当前状态与可修复项。
