@@ -175,9 +175,17 @@ local function get_cfg()
     -- Patterns are absolute and harmless outside their tree, so merge all
     -- stored scopes instead of guessing which one this session is in.
     local gg = g.guard_exclusions or {}
+    -- Set membership, not a linear vim.tbl_contains per pattern: a root
+    -- window can carry hundreds of exclusions and get_cfg() runs on every
+    -- FileType / BufEnter / jdtls opts hook.
+    local seen = {}
+    for _, pat in ipairs(cfg._guard_exclusions) do
+      seen[pat] = true
+    end
     for _, pats in pairs(gg) do
       for _, pat in ipairs(pats) do
-        if not vim.tbl_contains(cfg._guard_exclusions, pat) then
+        if not seen[pat] then
+          seen[pat] = true
           cfg._guard_exclusions[#cfg._guard_exclusions + 1] = pat
         end
       end
@@ -917,7 +925,7 @@ function M.setup(opts)
   -- the on_new_config hook; this handler covers entries + restarts)
   vim.api.nvim_create_autocmd({ "FileType" }, {
     group = C.augroup,
-    pattern = { "c", "cpp", "objc", "objcpp", "cuda" },
+    pattern = require("aosp-nav.clangd.controller").CPP_FILETYPES,
     callback = function(args)
       local file = vim.api.nvim_buf_get_name(args.buf)
       if file == "" then
@@ -987,7 +995,7 @@ function M.setup(opts)
             require("aosp-nav.kotlin.channel").ensure_bootstrap()
           end)
         end
-      elseif ft == "c" or ft == "cpp" then
+      elseif vim.tbl_contains(require("aosp-nav.clangd.controller").CPP_FILETYPES, ft) then
         require("aosp-nav.clangd.controller").on_file(file)
       end
     end,

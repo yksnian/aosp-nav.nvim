@@ -84,4 +84,20 @@ t.describe("ensure_entry on disk", function()
     t.raw_eq(#entries, 0)
     os.execute("rm -rf '" .. dir .. "'")
   end)
+
+  t.it("a valid but non-array JSON self-heals instead of aborting the handler", function()
+    local dir = tmpdir()
+    local file = dir .. "/compile_commands.json"
+    for _, body in ipairs({ "42", '"a string"', "null", "true" }) do
+      local f = io.open(file, "w")
+      f:write(body)
+      f:close()
+      t.same_list(cdb.read_cdb(file), {})
+      local entry = cdb.build_entry("/aosp", "/aosp/a.cpp", { "-I/aosp/inc" }, "clang++")
+      local r = cdb.ensure_entry(file, entry)
+      t.truthy(r and r.changed == true, "entry upsert recovered from " .. body)
+      t.raw_eq(#cdb.read_cdb(file), 1)
+    end
+    os.execute("rm -rf '" .. dir .. "'")
+  end)
 end)

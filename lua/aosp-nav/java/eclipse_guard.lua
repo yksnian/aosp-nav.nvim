@@ -33,6 +33,18 @@ local function contains(list, value)
   return false
 end
 
+local function same_list(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then
+    return false
+  end
+  for i = 1, #a do
+    if a[i] ~= b[i] then
+      return false
+    end
+  end
+  return true
+end
+
 M.SKIP_DIRS =
   { out = true, [".repo"] = true, [".git"] = true, node_modules = true, [".metadata"] = true }
 M.CACHE_TTL_MS = 24 * 60 * 60 * 1000
@@ -261,8 +273,10 @@ function M.ensure_exclusions_sync(store, folder, scan_fn)
   local norm = pathutil.normalize(folder)
   if not cache_is_warm(g, norm, now_ms()) then
     persist_report(store, norm, (scan_fn or M.scan_blockers_sync)(norm), now_ms())
+    -- persist_report wrote through global_update; our snapshot is stale.
+    return union_patterns(store:global_load())
   end
-  return union_patterns(store:global_load())
+  return union_patterns(g) -- warm scope: one store read, not two
 end
 
 ---Read-only half of the pre-start guard, for the synchronous jdt.ls root_dir
@@ -491,6 +505,10 @@ end
 function M.guard(store, detect, log, opts)
   opts = opts or {}
   local g = store:global_load()
+  -- global.json is shared by every root/nvim. Only write it when the guard
+  -- actually changed something: a warm cache hit used to decode + encode +
+  -- rewrite the whole file on every Java/Kotlin FileType event.
+  local dirty = false
   local handled = {}
   for _, p in ipairs(g.guard_handled or {}) do
     handled[p] = true
@@ -535,6 +553,7 @@ function M.guard(store, detect, log, opts)
       blockers = report.blockers,
       root_blocked = report.root_blocked,
     }
+    dirty = true
   end
   if cancelled then
     if log then
@@ -572,6 +591,9 @@ function M.guard(store, detect, log, opts)
       excl_cache[report.folder] = existing
     end
     added_total = added_total + added
+    if added > 0 then
+      dirty = true
+    end
     if added > 0 and log then
       log(
         string.format(
@@ -647,6 +669,9 @@ function M.guard(store, detect, log, opts)
   g.guard_cache = cache
   g.guard_exclusions = excl_cache
   if outcome == "clean" then
+    if was_pending then
+      dirty = true
+    end
     g.guard_clean_pending = nil
     -- Do NOT clear guard_handled here. The record is global while scans are
     -- per-window: a subtree with zero .project dirs (e.g. Connectivity) used
@@ -657,6 +682,9 @@ function M.guard(store, detect, log, opts)
     -- patterns that are not in the old record (=> oweClean as before).
     state.blocked_count = 0
   elseif outcome == "converged" then
+    if was_pending or not same_list(g.guard_handled, patterns_now) then
+      dirty = true
+    end
     g.guard_clean_pending = nil
     g.guard_handled = patterns_now
     state.blocked_count = 0
@@ -670,6 +698,9 @@ function M.guard(store, detect, log, opts)
     end
   else
     state.touched_session = true
+    if not was_pending then
+      dirty = true
+    end
     g.guard_clean_pending = true
     state.blocked_count = physical
     if log then
@@ -696,7 +727,9 @@ function M.guard(store, detect, log, opts)
       )
     end
   end
-  store:global_save(g)
+  if dirty then
+    store:global_save(g)
+  end
   return outcome
 end
 

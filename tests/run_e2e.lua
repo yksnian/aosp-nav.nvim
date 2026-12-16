@@ -1405,6 +1405,17 @@ t.describe("E2E: clangd channel", function()
     )
   end)
 
+  t.it("C/C++ filetypes and atomic-write tmp names stay consistent", function()
+    local fts = require("aosp-nav.clangd.controller").CPP_FILETYPES
+    t.truthy(vim.tbl_contains(fts, "objcpp"), "objcpp is in the shared filetype list")
+    t.truthy(vim.tbl_contains(fts, "cuda"), "cuda is in the shared filetype list")
+    local fsutil = require("aosp-nav.infra.fs")
+    t.truthy(
+      fsutil.unique_suffix() ~= fsutil.unique_suffix(),
+      "two writes in one process never share a tmp path"
+    )
+  end)
+
   t.it("native_cmd never breaks clangd when the hook itself errors", function()
     local controller = require("aosp-nav.clangd.controller")
     local aosp_nav = require("aosp-nav")
