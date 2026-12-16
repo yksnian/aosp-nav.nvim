@@ -66,6 +66,38 @@ local function log(msg)
   end
 end
 
+-- One large (155 MB) cc_deps read per path at a time. Opening a C++ buffer
+-- fires FileType twice plus BufEnter; without coalescing those three
+-- coroutines each read the whole document before any segment cache exists.
+-- Returns an awaitable registration for async.await().
+local large_reads = {} -- path -> { waiters = { cb } }
+local function single_large_read(path)
+  return function(cb)
+    local entry = large_reads[path]
+    if entry then
+      entry.waiters[#entry.waiters + 1] = cb
+      return
+    end
+    entry = { waiters = { cb } }
+    large_reads[path] = entry
+    local ok, read = pcall(fs.read_file_maybe_async, path)
+    if not ok then
+      large_reads[path] = nil
+      for _, w in ipairs(entry.waiters) do
+        w(nil)
+      end
+      return
+    end
+    read(function(text)
+      large_reads[path] = nil
+      for _, w in ipairs(entry.waiters) do
+        w(text)
+      end
+    end)
+  end
+end
+M._single_large_read = single_large_read -- test hook: concurrent read coalescing
+
 function M.init(deps)
   S.deps = deps
 end
@@ -86,6 +118,10 @@ function M._reset()
   S.states = {}
   S.bp_index_cache = nil
   S.restart_timer = nil
+  for p in pairs(large_reads) do
+    large_reads[p] = nil
+  end
+  cc_deps._reset_seg_cache()
 end
 
 function M.is_cpp_file(file)
@@ -329,26 +365,26 @@ function M._file_info(root, file)
     if cached and cached.stamp == stamp then
       return cached.info
     end
-    -- module_bp_cc_deps.json is ~160 MB on a full AOSP tree. A synchronous
-    -- io.read("*a") here froze the UI ~180 ms on every first C/C++ open
-    -- (measured 162,042,518 bytes -> 180 ms). We are already inside an
-    -- async coroutine: read it off the event loop, then hand the text to the
-    -- pure lookup via a read_file override. Small files (Android.bp) still
-    -- go through the normal sync path.
-    local preread = {}
-    preread[deps_file] = async.await(fs.read_file_maybe_async(deps_file))
-    local read_override = io_
-    if preread[deps_file] ~= nil then
-      read_override = {}
-      for k, v in pairs(io_) do
-        read_override[k] = v
+    -- The extracted module sections are cached on disk (a few tens of KB),
+    -- keyed by the deps stamp + Android.bp module names. On a hit the 155 MB
+    -- document is never touched. On a miss we read it through an injected
+    -- `read_large` that awaits off the event loop and coalesces the multiple
+    -- FileType/BufEnter coroutines fired by one buffer open into ONE read.
+    local read_override = {}
+    for k, v in pairs(io_) do
+      read_override[k] = v
+    end
+    local store = S.deps and S.deps.store
+    if store and type(store.read_segments) == "function" then
+      read_override.read_segments = function(key)
+        return store:read_segments(root, key)
       end
-      read_override.read_file = function(p)
-        if preread[p] ~= nil then
-          return preread[p]
-        end
-        return io_.read_file(p)
+      read_override.write_segments = function(key, payload)
+        return store:write_segments(root, key, payload)
       end
+    end
+    read_override.read_large = function(p)
+      return async.await(single_large_read(p))
     end
     local info = cc_deps.lookup_cc_deps(root, file, deps_file, read_override)
     if stamp then

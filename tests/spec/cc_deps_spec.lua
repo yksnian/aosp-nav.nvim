@@ -111,6 +111,23 @@ t.describe("segment scanner", function()
     local out = scanner.finish()
     t.same_list(keys_of(out), {})
   end)
+
+  t.it("the fast find-based extraction matches the line scanner", function()
+    local names = { "libnetd_server", "libnetd_server_defaults", "other", "absent" }
+    local slow, slow_head = cd.extract_segments_and_head(DOC, names)
+    local fast, fast_head = cd.extract_segments_and_head_fast(DOC, names)
+    t.truthy(fast, "the tab-indented soong shape takes the fast path")
+    t.same_list(keys_of(fast), keys_of(slow))
+    for name, seg in pairs(slow) do
+      t.eq(cd.parse_module_segment(fast[name], name), cd.parse_module_segment(seg, name))
+    end
+    t.same_list(fast_head, slow_head, "compiler head lines are identical")
+  end)
+
+  t.it("the fast path refuses a compact / non-soong document", function()
+    t.falsy(cd.extract_segments_and_head_fast('{"modules":{"m":{"srcs":["a.cpp"]}}}', { "m" }))
+    t.falsy(cd.extract_segments_and_head_fast("", { "m" }))
+  end)
 end)
 
 t.describe("top compilers", function()
@@ -277,6 +294,79 @@ t.describe("lookup_cc_deps end-to-end", function()
     t.raw_eq(r.compiler, root .. "/prebuilts/clang/host/linux-x86/clang-r584948b/bin/clang++")
     t.raw_eq(r.args[1], "--target=aarch64-linux-android")
     t.truthy(contains(r.args, "-I" .. path.join(root, "system/libbase/include")))
+    os.execute("rm -rf '" .. root .. "'")
+  end)
+
+  t.it("a persisted segment cache avoids reading the big document again", function()
+    cd._reset_seg_cache()
+    local root = os.tmpname()
+    os.remove(root)
+    os.execute("mkdir -p '" .. root .. "/system/netd/server'")
+    local src_dir = path.join(root, "system/netd/server")
+    local bf = io.open(path.join(src_dir, "Android.bp"), "w")
+    bf:write('cc_library_shared { name: "libnetd_server", srcs: ["BandwidthController.cpp"] }')
+    bf:close()
+    local file = path.join(src_dir, "BandwidthController.cpp")
+    local ff = io.open(file, "w")
+    ff:write("int main(){}")
+    ff:close()
+    local deps = path.join(root, "deps.json")
+    local df = io.open(deps, "w")
+    df:write(DOC)
+    df:close()
+
+    local disk = {}
+    local big_reads = 0
+    local io_ = {
+      is_dir = function()
+        return false
+      end,
+      is_executable = function()
+        return true
+      end,
+      stat = function(p)
+        if p == deps then
+          return { mtime_ms = 1234, size = #DOC }
+        end
+        return nil
+      end,
+      read_file = function(p)
+        if p == deps then
+          big_reads = big_reads + 1
+        end
+        local f = io.open(p, "r")
+        if not f then
+          return nil
+        end
+        local c = f:read("*a")
+        f:close()
+        return c
+      end,
+      bp = bp.nearest_bp(file, root, function(p)
+        return p == path.join(src_dir, "Android.bp")
+      end),
+      read_segments = function(key)
+        return disk[key]
+      end,
+      write_segments = function(key, payload)
+        disk[key] = payload
+        return true
+      end,
+    }
+    local first = cd.lookup_cc_deps(root, file, deps, io_)
+    t.truthy(first, "the first lookup still resolves the module")
+    t.eq(big_reads, 1, "the big document is read once on a miss")
+    local keys = 0
+    for _ in pairs(disk) do
+      keys = keys + 1
+    end
+    t.eq(keys, 1, "one segment cache entry was persisted")
+    cd._reset_seg_cache() -- simulate the next nvim process
+    local second = cd.lookup_cc_deps(root, file, deps, io_)
+    t.truthy(second, "the disk cache still resolves the module")
+    t.eq(big_reads, 1, "the 155 MB document is NOT read again")
+    t.eq(second.module, first.module)
+    t.same_list(second.args, first.args)
     os.execute("rm -rf '" .. root .. "'")
   end)
 end)

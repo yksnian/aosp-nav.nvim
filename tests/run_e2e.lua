@@ -1357,6 +1357,34 @@ t.describe("E2E: clangd channel", function()
     t.raw_eq(st.module, "libnetd_server")
   end)
 
+  t.it("concurrent cc_deps reads are coalesced into one", function()
+    local controller = require("aosp-nav.clangd.controller")
+    local fs = require("aosp-nav.infra.fs")
+    controller._reset()
+    local real = fs.read_file_maybe_async
+    local created, fire = 0, nil
+    fs.read_file_maybe_async = function()
+      created = created + 1
+      return function(cb)
+        fire = cb
+      end
+    end
+    local got = {}
+    for _ = 1, 3 do
+      controller._single_large_read("/fake/cc_deps.json")(function(v)
+        got[#got + 1] = v
+      end)
+    end
+    fs.read_file_maybe_async = real
+    t.eq(created, 1, "three FileType/BufEnter coroutines share ONE read")
+    t.eq(#got, 0, "waiters are suspended until the read finishes")
+    fire("the-text")
+    t.eq(#got, 3)
+    t.raw_eq(got[1], "the-text")
+    t.raw_eq(got[3], "the-text")
+    controller._reset()
+  end)
+
   t.it("native_cmd rewrites the argv at spawn time (nvim >= 0.11 wiring)", function()
     local controller = require("aosp-nav.clangd.controller")
     shim.shim.last_rpc_start = nil

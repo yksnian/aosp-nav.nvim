@@ -464,6 +464,29 @@ function Store:write_cache(root, value)
   return write_json_file(self:cache_file(root), value)
 end
 
+---Small JSON cache of the cc_deps module sections extracted for one lookup
+---key (deps stamp + Android.bp module names). See clangd/cc_deps.lua: the
+---source document is ~155 MB, the extracted sections are a few tens of KB.
+function Store:segments_file(root, key)
+  return pathutil.join(self:cdb_dir(root), "segments-" .. hash.djb2(key) .. ".json")
+end
+
+function Store:read_segments(root, key)
+  local v, err = read_json_file(self:segments_file(root, key))
+  if err then
+    return nil, err
+  end
+  if type(v) == "table" and v.key == key and type(v.segments) == "table" then
+    return v
+  end
+  return nil
+end
+
+function Store:write_segments(root, key, payload)
+  self:ensure_dir()
+  return write_json_file(self:segments_file(root, key), payload)
+end
+
 ---Read the cached start-settings fragment (raw table, or nil). Kept separate
 ---from the jar cache so a forced jar rescan never loses the fragment, and so
 ---a corrupt file cannot invalidate the jar list.
