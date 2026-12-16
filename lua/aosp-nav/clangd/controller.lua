@@ -56,6 +56,16 @@ M.CPP_EXTS = {
 local S = {
   states = {}, -- root -> { origin, cdb_dir, module, entries, logged, suggested, file_cache }
   restart_timer = nil,
+  -- root -> --compile-commands-dir we already restarted for. The FileType
+  -- event fired by restart() re-enters apply_args_to_running(); without this
+  -- guard a comparison that never converges restarts clangd forever.
+  restart_for = {},
+  restart_warned = {}, -- root -> flag (one diagnostic line per flag, not per FileType)
+  -- client root_dir -> { cmd, flag } of the argv that client actually spawned.
+  -- A single process-wide _last_native_spawn is not enough: two clangd clients
+  -- (or a lifted workspace root) make one client's argv be compared against
+  -- another client's target directory, so changed stays true after a restart.
+  native_spawns = {},
   bp_index_cache = nil, -- { root, index }
   deps = nil,
 }
@@ -118,6 +128,9 @@ function M._reset()
   S.states = {}
   S.bp_index_cache = nil
   S.restart_timer = nil
+  S.restart_for = {}
+  S.restart_warned = {}
+  S.native_spawns = {}
   for p in pairs(large_reads) do
     large_reads[p] = nil
   end
@@ -292,6 +305,10 @@ function M.native_cmd(base_cmd, delegate)
     local root = config and config.root_dir or nil
     local new_config = { cmd = { _unpack(base) } }
     local ok, err = pcall(handler, new_config, root)
+    if not ok then
+      -- never let the hook break clangd entirely: fall back to the base argv
+      new_config = { cmd = { _unpack(base) } }
+    end
     -- inspection hook (tests, :Aosp panel): what the last spawn saw
     M._last_native_spawn = {
       root = root,
@@ -299,10 +316,15 @@ function M.native_cmd(base_cmd, delegate)
       err = err,
       cmd = { _unpack(new_config.cmd) },
     }
-    if not ok then
-      -- never let the hook break clangd entirely: fall back to the base argv
-      new_config = { cmd = { _unpack(base) } }
+    -- Per-client record: apply_args_to_running must compare a client against
+    -- the argv THAT client started with, not the last spawn in the process.
+    local rec = { root = root, cmd = { _unpack(new_config.cmd) }, flag = nil }
+    for _, a in ipairs(rec.cmd) do
+      if a:sub(1, #clangd_args.CC_DIR_FLAG + 1) == clangd_args.CC_DIR_FLAG .. "=" then
+        rec.flag = a
+      end
     end
+    S.native_spawns[root and pathutil.normalize(root) or "__no_root__"] = rec
     if type(delegate) == "function" then
       local merged = vim.tbl_deep_extend("force", {}, config or {}, { cmd = new_config.cmd })
       return delegate(dispatchers, merged)
@@ -525,22 +547,58 @@ local function schedule_restart(root)
   end
 end
 
+---The spawn record for ONE client, keyed by its root_dir. Falling back to the
+---process-wide _last_native_spawn is only needed for clients started before
+---the per-root records existed (or by an older plugin instance).
+local function spawn_record_of(c)
+  local dir = c.config and c.config.root_dir
+  if dir then
+    local rec = S.native_spawns[pathutil.normalize(dir)]
+    if rec then
+      return rec
+    end
+  end
+  return M._last_native_spawn -- fallback for a client whose root was not recorded
+end
+
 ---Effective argv of a running clangd client. On the native (>=0.11) path
 ---config.cmd is the wrapper FUNCTION returned by native_cmd(), not a table;
 ---handing it to ipairs/remove_own_arguments would raise. native_cmd records
----the argv it actually spawned in _last_native_spawn, so use that instead.
+---the argv it actually spawned, so use that instead.
 ---@return table|nil nil when the argv cannot be determined (a foreign cmd
 ---function we did not install) — the caller then skips the restart rather
 ---than guessing and re-entering the loop.
-local function running_cmd_of(c)
+local function running_cmd_of(c, rec)
   local cmd = c.config and c.config.cmd
   if type(cmd) == "table" then
     return cmd
   end
-  if type(cmd) == "function" and M.is_native_cmd(cmd) and M._last_native_spawn then
-    return M._last_native_spawn.cmd or {}
+  if type(cmd) == "function" and M.is_native_cmd(cmd) and rec then
+    return rec.cmd or {}
   end
   return nil
+end
+
+---Flags this plugin wrote: the on-disk list (survives restarts, also used by
+---legacy lspconfig) PLUS the exact flag of this client's recorded spawn.
+---`own_clangd_args` is one global value shared by every root and every nvim
+---instance, so relying on it alone can leave a stale flag in `base`, which
+---the planner then mistakes for a user-configured --compile-commands-dir.
+local function own_flags_of(rec)
+  local set = {}
+  if S.deps and S.deps.store then
+    for _, a in ipairs(S.deps.store:global_load().own_clangd_args or {}) do
+      set[a] = true
+    end
+  end
+  if rec and rec.flag then
+    set[rec.flag] = true
+  end
+  local out = {}
+  for a in pairs(set) do
+    out[#out + 1] = a
+  end
+  return out
 end
 
 ---Re-apply the --compile-commands-dir to a RUNNING clangd: only restarts
@@ -558,26 +616,44 @@ local function apply_args_to_running(root, st)
   if st.cdb_dir == nil or not vim or not vim.lsp then
     return
   end
+  root = pathutil.normalize(root) -- one guard key per root, regardless of caller
+  local flag = clangd_args.compile_commands_flag(st.cdb_dir)
   local changed = false
   for _, c in ipairs(vim.lsp.get_clients({ name = "clangd" })) do
     local dir = c.config and c.config.root_dir
     if dir and pathutil.is_within(root, dir) then
-      local cmd = running_cmd_of(c)
+      local rec = spawn_record_of(c)
+      local cmd = running_cmd_of(c, rec)
       if cmd ~= nil then
-        local own = {}
-        if S.deps.store then
-          own = S.deps.store:global_load().own_clangd_args or {}
-        end
-        local plan = clangd_args.plan_clangd_arguments(cmd, st.cdb_dir, own)
+        local plan = clangd_args.plan_clangd_arguments(cmd, st.cdb_dir, own_flags_of(rec))
         if plan.changed then
           changed = true
         end
       end
     end
   end
-  if changed then
-    schedule_restart(root)
+  if not changed then
+    return
   end
+  -- restart() fires doautocmd FileType -> on_file() -> here again. If the
+  -- comparison still disagrees (a foreign argv, a hook that cannot inject,
+  -- a lifted workspace root, several clangd clients), one restart is enough:
+  -- repeating it never fixes the argv and closes an endless restart loop.
+  -- A real tier/directory change yields a different flag and still gets one.
+  if S.restart_for[root] == flag then
+    if S.restart_warned[root] ~= flag then
+      S.restart_warned[root] = flag
+      log("clangd argv still differs from " .. flag .. "; keeping the running client")
+    end
+    return
+  end
+  S.restart_for[root] = flag
+  schedule_restart(root)
+end
+
+M._apply_args_to_running = apply_args_to_running -- test hook (loop convergence)
+M._restart_for = function()
+  return S.restart_for
 end
 
 ---FileType handler for c/cpp files under an AOSP root (async).
@@ -679,6 +755,9 @@ function M.reset()
   end
   S.states = {}
   S.bp_index_cache = nil
+  S.restart_for = {}
+  S.restart_warned = {}
+  S.native_spawns = {}
   if S.deps and S.deps.store then
     S.deps.store:global_update(function(g)
       g.own_clangd_args = nil

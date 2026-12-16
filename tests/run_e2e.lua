@@ -1425,6 +1425,108 @@ t.describe("E2E: clangd channel", function()
     )
   end)
 
+  t.it("each clangd client is compared against the argv IT spawned", function()
+    -- Regression: one process-wide _last_native_spawn made client A inherit
+    -- client B's argv. With a lifted workspace root (or a second checkout)
+    -- the planner then saw a "changed" argv that a restart could never fix.
+    local controller = require("aosp-nav.clangd.controller")
+    local ca = require("aosp-nav.clangd.clangd_args")
+    local store = aosp_nav._store()
+    controller._reset()
+    local saved_clients = shim.shim.clients
+    local saved_async = shim.shim.defer_async
+    local saved_own = store:global_load().own_clangd_args
+    local real_hook = aosp_nav.clangd_on_new_config
+    shim.shim.defer_async = true
+    shim.shim.defer_queue = {}
+    local foreign = ca.compile_commands_flag("/tmp/foreign-cdb")
+    store:global_update(function(g)
+      g.own_clangd_args = { foreign }
+      return g
+    end)
+    local function spawn_at(dir, cdb)
+      aosp_nav.clangd_on_new_config = function(new_config, _root)
+        new_config.cmd = { "clangd", "--background-index", ca.compile_commands_flag(cdb) }
+      end
+      local wrapper = controller.native_cmd({ "clangd" })
+      wrapper({}, { root_dir = dir })
+      return wrapper
+    end
+    local ok, err = pcall(function()
+      local wanted = "/tmp/cdb-compdb"
+      local wrapper = spawn_at(AOSP, wanted)
+      -- This second spawn is the LAST one: it used to overwrite the single
+      -- global record that apply_args_to_running consulted for client A.
+      spawn_at(AOSP .. "/system/netd", "/tmp/foreign-cdb")
+      shim.shim.clients = {
+        { id = 771, name = "clangd", config = { name = "clangd", root_dir = AOSP, cmd = wrapper } },
+      }
+      controller._apply_args_to_running(AOSP, { origin = "compdb", cdb_dir = wanted })
+      t.raw_eq(#shim.shim.defer_queue, 0, "a matching argv never schedules a restart")
+    end)
+    aosp_nav.clangd_on_new_config = real_hook
+    shim.shim.clients = saved_clients
+    shim.shim.defer_async = saved_async
+    shim.shim.defer_queue = {}
+    store:global_update(function(g)
+      g.own_clangd_args = saved_own
+      return g
+    end)
+    controller._reset()
+    if not ok then
+      error(err)
+    end
+  end)
+
+  t.it("a comparison that never converges restarts clangd once, not forever", function()
+    -- Regression for the observed "clangd arguments changed -> restarting
+    -- clangd" every ~36 s: restart() fires doautocmd FileType, on_file()
+    -- calls apply_args_to_running() again, and a hook that cannot inject the
+    -- flag never converges. One restart per target directory is the ceiling.
+    local controller = require("aosp-nav.clangd.controller")
+    local ca = require("aosp-nav.clangd.clangd_args")
+    local real_hook = aosp_nav.clangd_on_new_config
+    controller._reset()
+    local saved_clients = shim.shim.clients
+    local saved_async = shim.shim.defer_async
+    shim.shim.defer_async = true
+    shim.shim.defer_queue = {}
+    aosp_nav.clangd_on_new_config = function(new_config, _root)
+      new_config.cmd = { "clangd", "--background-index" } -- hook cannot inject
+    end
+    local ok, err = pcall(function()
+      local wrapper = controller.native_cmd({ "clangd" })
+      wrapper({}, { root_dir = AOSP })
+      shim.shim.clients = {
+        { id = 772, name = "clangd", config = { name = "clangd", root_dir = AOSP, cmd = wrapper } },
+      }
+      local st = { origin = "compdb", cdb_dir = "/tmp/cdb-compdb" }
+      for _ = 1, 6 do
+        controller._apply_args_to_running(AOSP, st)
+        wrapper({}, { root_dir = AOSP }) -- the FileType-driven respawn
+      end
+      t.raw_eq(#shim.shim.defer_queue, 1, "only one restart is queued for this directory")
+      t.raw_eq(
+        controller._restart_for()[AOSP],
+        ca.compile_commands_flag("/tmp/cdb-compdb"),
+        "the guard is keyed by the target --compile-commands-dir"
+      )
+      -- A real tier upgrade (cc_deps -> compdb, or a new build output dir)
+      -- still gets its own restart.
+      st.cdb_dir = "/tmp/cdb-new"
+      controller._apply_args_to_running(AOSP, st)
+      t.raw_eq(#shim.shim.defer_queue, 2, "a genuine directory change still restarts clangd")
+    end)
+    aosp_nav.clangd_on_new_config = real_hook
+    shim.shim.clients = saved_clients
+    shim.shim.defer_async = saved_async
+    shim.shim.defer_queue = {}
+    controller._reset()
+    if not ok then
+      error(err)
+    end
+  end)
+
   t.it("bp tier resolves module flags through the nearest Android.bp", function()
     -- Regression (H1): _file_info used to omit opts.bp, so lookup_bp skipped
     -- the entire module-flag branch and only curated includes survived.
