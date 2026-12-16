@@ -1148,26 +1148,50 @@ local function save_start_settings(root, base, scope, settings)
   end)
 end
 
----Sync settings fragment for the jdtls opts hook (cache-based, no scan).
----
----The importer switches + guard exclusions are START-ONLY settings: jdt.ls
----reads them once at initialize, and a stale jar cache must never withhold
----them. A cache stamped before the first build is invalid by definition
----(see cache_model.is_cache_valid), and returning nil there used to drop
----everything — buildship then imported the gradle/eclipse projects under the
----tree and suppressed the invisible project. jars/sourcePaths stay
----best-effort: without a usable cache the scan's live push delivers them as
----soon as the session is ready.
----Returns the `java` settings table (never nil once the plugin is set up).
-function M.cached_java_settings(root)
-  if not S.deps then
+---Compact-index disk IO for one root (see jar/index_cache). Plain-Lua
+---callers without a store simply skip the disk cache and decode the JSON.
+---The one-time encode of a freshly decoded index is sliced across idle ticks
+---(256 modules per turn) so it never monopolizes the editor main thread.
+local function compact_index_opts(root)
+  local store = S.deps and S.deps.store
+  if not store or type(store.read_index) ~= "function" or type(store.write_index) ~= "function" then
     return nil
   end
-  root = pathutil.normalize(root)
-  local sess = S.sessions[root]
-  if sess and settled(root, sess) and sess.settings_fragment then
-    return sess.settings_fragment
-  end
+  return {
+    compact_read = function()
+      return store:read_index(root)
+    end,
+    compact_schedule = function(index, stamps)
+      if vim == nil or type(vim.defer_fn) ~= "function" then
+        return
+      end
+      local ok, step, result = pcall(function()
+        local ic = require("aosp-nav.jar.index_cache")
+        return ic.encoder(index, stamps)
+      end)
+      if not ok then
+        return
+      end
+      local function slice()
+        local done = step(256)
+        if done then
+          local text = result()
+          if text then
+            pcall(store.write_index, store, root, text)
+          end
+        else
+          vim.defer_fn(slice, 0)
+        end
+      end
+      vim.defer_fn(slice, 0)
+    end,
+  }
+end
+
+---Cheap inputs shared by the start-settings decision and the derivation.
+---Nothing here touches the soong index: stats, small JSON reads and the
+---(memoized) symlink map only.
+local function settings_inputs(root)
   local cfg = S.deps.cfg()
   local ex = config_mod.effective_exclusions(cfg, defaults_mod.defaults)
   local fhash = cache_model.filters_hash(ex)
@@ -1179,7 +1203,6 @@ function M.cached_java_settings(root)
   if jars ~= nil and #jars == 0 then
     jars = nil
   end
-
   local folder = effective_folder_for(root)
   local root_window = folder ~= nil
     and pathutil.relative(pathutil.normalize(folder), pathutil.normalize(root)) == ""
@@ -1191,21 +1214,89 @@ function M.cached_java_settings(root)
       modules = M.DEFAULT_ROOT_MODULES
     end
   end
+  return {
+    cfg = cfg,
+    fhash = fhash,
+    stamp = stamp,
+    cache_ok = cache_ok,
+    jars = jars,
+    folder = folder,
+    root_window = root_window,
+    modules = modules,
+    base = settings_base_key(root, cfg, fhash, stamp, cache_ok),
+    scope = settings_scope_key(root, folder, modules),
+  }
+end
 
+---The full fragment already available (settled session or disk cache), else
+---nil. NEVER triggers a derivation: the jdt.ls start gate uses this to decide
+---whether it may initialize now or must wait for the async scan.
+function M.ready_settings(root)
+  if not S.deps then
+    return nil
+  end
+  root = pathutil.normalize(root)
+  local sess = S.sessions[root]
+  if sess and settled(root, sess) and sess.settings_fragment then
+    return sess.settings_fragment
+  end
+  local I = settings_inputs(root)
+  return cached_start_settings(root, I.base, I.scope)
+end
+
+---Cheap START-ONLY fragment for a scope whose full fragment is not derived
+---yet. Used while the async scan is running; the attach wrapper layers the
+---full fragment onto the config before initialize (see guard_attach.wrap).
+---Importer switches and exclusions must be present from the start: jdt.ls
+---reads them once at initialize, and a stale jar cache must never withhold
+---them (buildship would import the gradle/eclipse projects and suppress the
+---invisible project). jars/sourcePaths arrive with the full fragment.
+function M.start_only_settings(root)
+  if not S.deps then
+    return nil
+  end
+  root = pathutil.normalize(root)
+  local I = settings_inputs(root)
+  local io_ = fs.io()
+  -- In a lifted workspace the linked source roots and the "**/*" exclusion
+  -- are start-only too; workspace_adjust derives them without the index.
+  local rel, import_exclusions = workspace_adjust(root, I.folder, nil, io_)
+  return jdtls_channel.build_settings(root, { source_paths = rel }, {
+    import_exclusions = import_exclusions,
+    autobuild_off = autobuild_off_for(root, I.folder, rel and #rel or 0),
+  })
+end
+
+---Sync settings fragment for the jdtls opts hook (cache-based, no scan).
+---
+---A cache hit (or a settled session) is O(small JSON read). A miss still
+---derives the fragment synchronously for direct callers; the jdtls opts hook
+---no longer takes this path on a cold scope (see M.start_only_settings).
+---Returns the `java` settings table (never nil once the plugin is set up).
+function M.cached_java_settings(root)
+  if not S.deps then
+    return nil
+  end
+  root = pathutil.normalize(root)
+  local sess = S.sessions[root]
+  if sess and settled(root, sess) and sess.settings_fragment then
+    return sess.settings_fragment
+  end
+  local I = settings_inputs(root)
   -- A previous session already derived this exact fragment. Reading a few KB
   -- replaces the ~2 s cold computation (index decode + auto module selection
   -- + jar plan) that the jdtls opts hook otherwise pays while the first Java
   -- buffer is opening.
-  local base = settings_base_key(root, cfg, fhash, stamp, cache_ok)
-  local scope = settings_scope_key(root, folder, modules)
-  local hit = cached_start_settings(root, base, scope)
+  local hit = cached_start_settings(root, I.base, I.scope)
   if hit then
     return hit
   end
+  local cfg, jars, folder, modules, root_window = I.cfg, I.jars, I.folder, I.modules, I.root_window
+  local base, scope = I.base, I.scope
 
   local io_ = fs.io()
   local load_index = function()
-    return mi.load_index(root, log, io_.read_file, io_.decode, io_.stat)
+    return mi.load_index(root, log, io_.read_file, io_.decode, io_.stat, compact_index_opts(root))
   end
 
   -- sourcePaths are consumed when jdt.ls CREATES the invisible project: the
@@ -1502,7 +1593,7 @@ function M._scan_root(root)
     end
   end
   local load_index = function()
-    return mi.load_index(root, log, read_index, io_.decode, io_.stat)
+    return mi.load_index(root, log, read_index, io_.decode, io_.stat, compact_index_opts(root))
   end
   local plan = jar_plan.compute_injected_jars(root, jar_selection or {}, jars, log, {
     io = io_,

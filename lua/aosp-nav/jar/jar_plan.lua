@@ -34,6 +34,28 @@ local JAR_KINDS = { "javac", "combined", "turbine-combined" }
 local INTERMEDIATES_PREFIX = "out/soong/.intermediates/"
 
 local GENERATED_SRC_EXT = { [".aidl"] = true, [".proto"] = true }
+
+local function is_generated_src_ext(src)
+  return type(src) == "string" and GENERATED_SRC_EXT[src:match("%.[^./]+$") or ""] or false
+end
+
+---A compact-cached index replaces the raw srcs list (64% of the soong JSON)
+---with precomputed flags; use them when present, otherwise scan srcs.
+---bits: 2=generated source ext, 4=handwritten java, 8=generated java
+---(see jar/index_cache.FLAGS).
+local function any_src(e, pred, bit)
+  local f = mi.src_flag(e, bit)
+  if f ~= nil then
+    return f
+  end
+  for _, src in ipairs(e and e.srcs or {}) do
+    if pred(src) then
+      return true
+    end
+  end
+  return false
+end
+
 local GENERATED_STUB_JARS = {
   ["android_stubs_current.jar"] = true,
   ["android_system_stubs_current.jar"] = true,
@@ -297,12 +319,9 @@ function M.generated_module_dirs(index, module_dirs)
     for _, name in ipairs(index.by_path[d] or {}) do
       if not seen[d] then
         local entry = index.by_name[name]
-        for _, src in ipairs(entry and entry.srcs or {}) do
-          if type(src) == "string" and GENERATED_SRC_EXT[src:match("%.[^./]+$") or ""] then
-            seen[d] = true
-            out[#out + 1] = d
-            break
-          end
+        if entry and any_src(entry, is_generated_src_ext, 2) then
+          seen[d] = true
+          out[#out + 1] = d
         end
       end
     end
@@ -360,13 +379,7 @@ function M.generated_proto_prefixes(index, module_dirs)
           break
         end
       end
-      local handwritten = false
-      for _, src in ipairs(e.srcs or {}) do
-        if is_handwritten_java(src) then
-          handwritten = true
-          break
-        end
-      end
+      local handwritten = any_src(e, is_handwritten_java, 4)
       if has_proto and not handwritten then
         out[#out + 1] = INTERMEDIATES_PREFIX .. e.path .. "/" .. name .. "/"
       end
@@ -396,13 +409,8 @@ function M.generated_statslog_prefixes(index, module_dirs)
   end
   local gen_dirs = {}
   for _, e in pairs(index.by_name) do
-    if in_selected_dirs(module_dirs, e.path) then
-      for _, src in ipairs(e.srcs or {}) do
-        if is_generated_java(src) then
-          gen_dirs[e.path] = true
-          break
-        end
-      end
+    if in_selected_dirs(module_dirs, e.path) and any_src(e, is_generated_java, 8) then
+      gen_dirs[e.path] = true
     end
   end
   if next(gen_dirs) == nil then
@@ -411,27 +419,16 @@ function M.generated_statslog_prefixes(index, module_dirs)
 
   local handwritten = {}
   for name, e in pairs(index.by_name) do
-    if gen_dirs[e.path] then
-      for _, src in ipairs(e.srcs or {}) do
-        if is_handwritten_java(src) then
-          handwritten[e.path] = handwritten[e.path] or {}
-          handwritten[e.path][name] = true
-          break
-        end
-      end
+    if gen_dirs[e.path] and any_src(e, is_handwritten_java, 4) then
+      handwritten[e.path] = handwritten[e.path] or {}
+      handwritten[e.path][name] = true
     end
   end
 
   for name, e in pairs(index.by_name) do
     local siblings = handwritten[e.path]
     if gen_dirs[e.path] and siblings ~= nil and #(e.jars or {}) > 0 then
-      local pure = true
-      for _, src in ipairs(e.srcs or {}) do
-        if is_handwritten_java(src) then
-          pure = false
-          break
-        end
-      end
+      local pure = not any_src(e, is_handwritten_java, 4)
       local links_sibling = false
       if pure then
         for _, field in ipairs({ e.static_libs, e.dependencies, e.libs }) do

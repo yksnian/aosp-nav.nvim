@@ -2952,6 +2952,52 @@ t.describe("E2E: AOSP root window start fragment", function()
     t.truthy(direct.java.import, "derived java settings still layered on top")
   end)
 
+  t.it("a cold settings scope opts hook stays cheap and start-only", function()
+    local aosp_nav = require("aosp-nav")
+    local session = require("aosp-nav.session")
+    local mi = require("aosp-nav.jar.module_index")
+    local store = aosp_nav._store()
+    -- Simulate a scope with NO derived fragment on disk (fresh checkout /
+    -- rebuilt tree). The opts hook must not decode the soong index here.
+    local real_read = store.read_settings
+    store.read_settings = function()
+      return nil
+    end
+    session._state().sessions[AOSP] = nil
+    shim._cwd = AOSP
+    shim.set_active_file(
+      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
+      "java"
+    )
+    local real_index = mi.load_index
+    local decodes = 0
+    mi.load_index = function(...)
+      decodes = decodes + 1
+      return real_index(...)
+    end
+    local opts = {
+      settings = { java = {} },
+      root_dir = function()
+        return AOSP
+      end,
+    }
+    aosp_nav.jdtls_opts(opts)
+    mi.load_index = real_index
+    store.read_settings = real_read
+    t.eq(decodes, 0, "the FileType opts path never decodes the index on a cold scope")
+    local java = opts.settings.java
+    t.truthy(
+      java.import and java.import.gradle.enabled == false,
+      "importers stay off at initialize"
+    )
+    t.truthy(#java.import.exclusions >= 2, "start-only exclusions are present")
+    t.falsy(
+      java.project and java.project.referencedLibraries,
+      "the full classpath waits for the async scan (attached before initialize)"
+    )
+    t.truthy(session.start_only_settings(AOSP), "start-only fragment stays available")
+  end)
+
   t.it("jdtls_opts pins the client root once and keeps it across cwd/file changes", function()
     shim._cwd = AOSP
     shim.set_active_file(

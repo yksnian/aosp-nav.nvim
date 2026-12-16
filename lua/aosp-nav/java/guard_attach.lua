@@ -68,6 +68,12 @@ end
 ---Wrap nvim-jdtls's start_or_attach. `deps` supplies:
 ---  is_aosp(folder) -> bool, warm(folder) -> cold, patterns,
 ---  ensure_async(folder, cb), log(msg)
+---Optional start-settings gate (cold window scope):
+---  settings_pending(folder) -> bool, when_settings_ready(folder, cb),
+---  apply_settings(config), defer(fn, ms), settings_timeout_ms
+---The gate keeps the derived java settings (sourcePaths / classpath) in the
+---initialize payload without deriving them synchronously on the first Java
+---buffer: jdt.ls is started only after the async scan has written them.
 function M.wrap(base, deps)
   if type(base) ~= "function" then
     return base
@@ -87,14 +93,57 @@ function M.wrap(base, deps)
     end
     folder = pathutil.normalize(folder)
     local cold, patterns = deps.warm(folder)
-    if not cold then
+    local settings_pending = false
+    if type(deps.settings_pending) == "function" then
+      local okp, p = pcall(deps.settings_pending, folder)
+      settings_pending = okp and p == true
+    end
+
+    -- The pending entry stays until the ACTUAL start, so FileType events
+    -- arriving while we wait for the derived settings still coalesce.
+    local function start_now(e)
+      if pending[folder] ~= e then
+        return
+      end
+      pending[folder] = nil
+      local args = e.extra or { n = 0 }
+      e.base(e.config, unpack(args, 1, args.n))
+    end
+
+    local function launch(e)
+      if not settings_pending or type(deps.when_settings_ready) ~= "function" then
+        return start_now(e)
+      end
+      local done = false
+      local function go()
+        if done then
+          return
+        end
+        done = true
+        -- Layer the derived fragment onto EVERY settings shape before
+        -- initialize; the live push is only a fallback from here on.
+        if type(deps.apply_settings) == "function" then
+          pcall(deps.apply_settings, e.config)
+        end
+        start_now(e)
+      end
+      -- A failed / never-started scan must not hold jdt.ls forever: start
+      -- with the start-only fragment and let the live push heal the project.
+      if type(deps.defer) == "function" then
+        pcall(deps.defer, go, deps.settings_timeout_ms or 4000)
+      end
+      pcall(deps.when_settings_ready, folder, go)
+    end
+
+    if not cold and not settings_pending then
       M.inject(config, patterns)
       return base(config, ...)
     end
 
-    -- Cold scope: coalesce every FileType event for this folder into one
-    -- scan and one start. The most recent config wins (it is the buffer the
-    -- user is actually looking at when the scan completes).
+    -- Cold scope (guard exclusions and/or derived settings): coalesce every
+    -- FileType event for this folder into one scan and one start. The most
+    -- recent config wins (it is the buffer the user is actually looking at
+    -- when the scan completes).
     local extra = { n = select("#", ...), ... }
     local entry = pending[folder]
     if entry then
@@ -104,18 +153,23 @@ function M.wrap(base, deps)
     end
     entry = { config = config, extra = extra, base = base, deps = deps }
     pending[folder] = entry
-    deps.ensure_async(folder, function(found, pats)
+    local function finish(found, pats)
       local e = pending[folder]
-      pending[folder] = nil
       if e == nil then
         return
       end
-      if found then
-        M.inject(e.config, pats)
+      -- Warm guard scopes already carry their stored patterns; inject them
+      -- even when we are here only for the pending settings fragment.
+      if found or not cold then
+        M.inject(e.config, pats or patterns)
       end
-      local args = e.extra or { n = 0 }
-      e.base(e.config, unpack(args, 1, args.n))
-    end)
+      launch(e)
+    end
+    if cold then
+      deps.ensure_async(folder, finish)
+    else
+      finish(false, nil)
+    end
     return nil
   end
 end

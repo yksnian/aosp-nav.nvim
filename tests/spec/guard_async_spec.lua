@@ -345,6 +345,73 @@ t.describe("guard_attach.wrap", function()
     t.truthy(contains(started[1].settings.java.import.exclusions, ROOT .. "/new"))
   end)
 
+  t.it("a cold settings scope waits for the scan, then starts with full settings", function()
+    attach._reset()
+    local store = warm_store() -- guard exclusions warm, derived settings cold
+    local opts = {}
+    local started, applied = {}, {}
+    local ready_cb
+    local settings = {
+      project = {
+        sourcePaths = { "frameworks/base/core/java" },
+        referencedLibraries = { "/a.jar" },
+      },
+    }
+    local d = deps_for(store, opts)
+    d.settings_pending = function()
+      return true
+    end
+    d.when_settings_ready = function(folder, cb)
+      ready_cb = cb
+    end
+    d.apply_settings = function(config)
+      applied[#applied + 1] = config
+      config.settings.java.project = settings.project
+      config.init_options = { settings = { java = { project = settings.project } } }
+    end
+    local wrapped = attach.wrap(function(config)
+      started[#started + 1] = config
+    end, d)
+    local config = { root_dir = ROOT, settings = { java = {} } }
+    wrapped(config)
+    t.eq(#started, 0, "no initialize before the fragment is derived")
+    t.truthy(contains(config.settings.java.import.exclusions, ROOT .. "/legacy"))
+    t.truthy(ready_cb, "the settings wait is registered")
+    local second = { root_dir = ROOT, settings = { java = {} } }
+    wrapped(second)
+    t.eq(#started, 0, "repeated FileType events coalesce into one start")
+    ready_cb()
+    t.eq(#started, 1)
+    t.eq(applied[1], second, "the latest config is the one started")
+    t.same_list(started[1].settings.java.project.sourcePaths, settings.project.sourcePaths)
+    t.eq(#started[1].init_options.settings.java.project.referencedLibraries, 1)
+  end)
+
+  t.it("a settings wait that never resolves starts on the timeout fallback", function()
+    attach._reset()
+    local store = warm_store()
+    local opts = {}
+    local started, timed = 0, nil
+    local d = deps_for(store, opts)
+    d.settings_pending = function()
+      return true
+    end
+    d.when_settings_ready = function() end -- never calls back
+    d.defer = function(fn, ms)
+      timed = { fn = fn, ms = ms }
+    end
+    d.settings_timeout_ms = 4000
+    local wrapped = attach.wrap(function()
+      started = started + 1
+    end, d)
+    wrapped({ root_dir = ROOT, settings = { java = {} } })
+    t.eq(started, 0)
+    t.eq(timed.ms, 4000)
+    timed.fn()
+    timed.fn() -- idempotent: never start twice
+    t.eq(started, 1)
+  end)
+
   t.it("cold scan failure still starts jdt.ls (no exclusions)", function()
     guard._reset_session_flags()
     local store = fake_store()

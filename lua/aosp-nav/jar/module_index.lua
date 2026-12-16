@@ -26,6 +26,18 @@ function M.is_third_party_root(rel)
   return THIRD_PARTY_TOP[rel:match("^[^/]+")] or false
 end
 
+---src_flags bit test for a compact-cached module (see jar/index_cache).
+---Returns nil when the module still carries its raw srcs list, so callers
+---can fall back to scanning srcs. Powers of two, no bitwise operators: this
+---file must stay plain-Lua 5.1 compatible.
+function M.src_flag(entry, bit)
+  local f = entry and entry.src_flags
+  if f == nil then
+    return nil
+  end
+  return math.floor(f / bit) % 2 == 1
+end
+
 ---Derive candidate source roots from a module's .java srcs: a root is the
 ---path prefix ending at the LAST segment named java/src/kotlin (the deepest
 ---of the three wins). Srcs under out/ are generated files and are skipped.
@@ -137,8 +149,16 @@ function M.module_roots(index, name, memo)
   local e = index.by_name[name]
   local out = {}
   if e then
-    for r in pairs(M.derive_roots_from_srcs(e.srcs)) do
-      out[r] = true
+    -- compact-cached modules already carry the derived roots; the raw
+    -- srcs list (64% of the soong JSON) is deliberately absent there.
+    if e.roots ~= nil then
+      for r in pairs(e.roots) do
+        out[r] = true
+      end
+    else
+      for r in pairs(M.derive_roots_from_srcs(e.srcs)) do
+        out[r] = true
+      end
     end
     local deps = {}
     for _, d in ipairs(e.static_libs) do
@@ -219,15 +239,26 @@ local function has_first_party(index, name, memo)
   memo[name] = false -- cycle guard
   local e = index.by_name[name]
   if e then
-    for _, f in ipairs(e.srcs) do
-      if type(f) == "string" and f:sub(-5) == ".java" and f:sub(1, 4) ~= "out/" then
-        for r in pairs(M.derive_roots_from_srcs({ f })) do
-          if not M.is_third_party_root(r) then
-            memo[name] = true
-            return true
+    local first_party = M.src_flag(e, 1) -- index_cache.FLAGS.FIRST_PARTY
+    if first_party == nil then
+      first_party = false
+      for _, f in ipairs(e.srcs or {}) do
+        if type(f) == "string" and f:sub(-5) == ".java" and f:sub(1, 4) ~= "out/" then
+          for r in pairs(M.derive_roots_from_srcs({ f })) do
+            if not M.is_third_party_root(r) then
+              first_party = true
+              break
+            end
+          end
+          if first_party then
+            break
           end
         end
       end
+    end
+    if first_party then
+      memo[name] = true
+      return true
     end
     for _, d in ipairs(e.static_libs) do
       if has_first_party(index, d, memo) then
@@ -635,8 +666,14 @@ end
 
 ---Load and cache the soong java build index.
 ---read_file(path) -> string|nil and decode(str) -> value, err are injected.
+---Optional `opts.compact_read()` / `opts.compact_write(text)` add a disk cache
+---for the DERIVED index (see jar/index_cache): a fresh process then rebuilds
+---it from a small tab-separated file instead of decoding the ~59 MB JSON on
+---the main thread. Any miss / stamp change / corrupt file falls back to the
+---real decode transparently.
 ---Returns the index or nil (missing file / invalid JSON).
-function M.load_index(aosp_root, log, read_file, decode, stat)
+function M.load_index(aosp_root, log, read_file, decode, stat, opts)
+  opts = opts or {}
   local stamps = M.index_stamps(aosp_root, stat)
   local hit = index_cache[aosp_root]
   if hit and hit.deps_m == stamps.deps_m and hit.ninja_m == stamps.ninja_m then
@@ -650,34 +687,63 @@ function M.load_index(aosp_root, log, read_file, decode, stat)
     end
     return hit.index
   end
-  local file = pathutil.join(aosp_root, "out/soong/module_bp_java_deps.json")
-  local raw = read_file(file)
-  if raw == nil then
-    return nil
-  end
   local t0 = os.clock()
-  local parsed, err = decode(raw)
-  if parsed == nil then
-    if log then
-      log(string.format("[aosp-nav] module index: %s is not valid JSON: %s", file, tostring(err)))
+  local ic = require("aosp-nav.jar.index_cache")
+  local index = nil
+  if type(opts.compact_read) == "function" then
+    local ok, text = pcall(opts.compact_read)
+    if ok and type(text) == "string" then
+      index = ic.decode(text, stamps)
+      if index and log then
+        log(
+          string.format(
+            "[aosp-nav] module index: compact cache hit (%d modules, %.0f ms)",
+            index.module_count,
+            (os.clock() - t0) * 1000
+          )
+        )
+      end
     end
-    return nil
   end
-  local index = M.build_index(parsed)
+  if index == nil then
+    local file = pathutil.join(aosp_root, "out/soong/module_bp_java_deps.json")
+    local raw = read_file(file)
+    if raw == nil then
+      return nil
+    end
+    local parsed, err = decode(raw)
+    if parsed == nil then
+      if log then
+        log(string.format("[aosp-nav] module index: %s is not valid JSON: %s", file, tostring(err)))
+      end
+      return nil
+    end
+    index = M.build_index(parsed)
+    if log then
+      log(
+        string.format(
+          "[aosp-nav] module index: %d modules from %s (%.0f ms)",
+          index.module_count,
+          file,
+          (os.clock() - t0) * 1000
+        )
+      )
+    end
+    if type(opts.compact_schedule) == "function" then
+      -- nvim layer builds/writes the compact cache in bounded slices so the
+      -- one-time encode never occupies the main thread.
+      pcall(opts.compact_schedule, index, stamps)
+    elseif type(opts.compact_write) == "function" then
+      local ok, payload = pcall(ic.encode, index, stamps)
+      if ok and payload then
+        pcall(opts.compact_write, payload)
+      end
+    end
+  end
   cache_insert(
     aosp_root,
     { deps_m = stamps.deps_m, ninja_m = stamps.ninja_m, index = index, at = os.clock() }
   )
-  if log then
-    log(
-      string.format(
-        "[aosp-nav] module index: %d modules from %s (%.0f ms)",
-        index.module_count,
-        file,
-        (os.clock() - t0) * 1000
-      )
-    )
-  end
   return index
 end
 

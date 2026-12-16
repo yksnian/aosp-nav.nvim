@@ -72,6 +72,11 @@ function Store:settings_file(root)
   return pathutil.join(self:root_dir(root), "start-settings.json")
 end
 
+---Compact derived soong index cache (see jar/index_cache.lua).
+function Store:index_file(root)
+  return pathutil.join(self:root_dir(root), "module-index.txt")
+end
+
 ---The managed clangd CDB dir for a root.
 function Store:cdb_dir(root)
   return pathutil.join(self:root_dir(root), "cpp")
@@ -304,11 +309,7 @@ end
 ---Atomic write: encode (pcall), flush (checked) and only then rename. A
 ---failed encode/write/close removes the tmp file and leaves the previous
 ---state intact — a partial file must never be promoted over good state.
-local function write_json_file(file, value)
-  local ok_enc, encoded = pcall(json.encode, value)
-  if not ok_enc or encoded == nil then
-    return nil, "cannot encode state for " .. file .. ": " .. tostring(encoded)
-  end
+local function write_raw_file(file, encoded)
   local dir = pathutil.parent(file)
   -- 唯一性: 秒级时间戳在两个 nvim 同秒写同一 root 时会撞名, 交错写坏缓存。
   -- 表地址在同一进程内唯一, 跨进程由 os.time/os.clock 组合区分。
@@ -334,6 +335,14 @@ local function write_json_file(file, value)
     return nil, tostring(err)
   end
   return true
+end
+
+local function write_json_file(file, value)
+  local ok_enc, encoded = pcall(json.encode, value)
+  if not ok_enc or encoded == nil then
+    return nil, "cannot encode state for " .. file .. ": " .. tostring(encoded)
+  end
+  return write_raw_file(file, encoded)
 end
 
 ---Load the per-root state (an empty table when missing). NOT cached: the
@@ -375,6 +384,7 @@ end
 function Store:clear(root)
   os.remove(self:state_file(root))
   os.remove(self:settings_file(root))
+  os.remove(self:index_file(root))
 end
 
 ---List every per-checkout folder name (aosp-<djb2>) under the store base.
@@ -470,6 +480,26 @@ end
 function Store:write_settings(root, value)
   self:ensure_dir()
   return write_json_file(self:settings_file(root), value)
+end
+
+---Raw compact index cache (large text, never JSON). A rebuild changes the
+---stamps in its header, so a forced jar rescan does not need to drop it.
+function Store:read_index(root)
+  local f = io.open(self:index_file(root), "r")
+  if not f then
+    return nil
+  end
+  local content = f:read("*a")
+  local closed = f:close()
+  if not content or not closed then
+    return nil
+  end
+  return content
+end
+
+function Store:write_index(root, text)
+  self:ensure_dir()
+  return write_raw_file(self:index_file(root), text)
 end
 
 function Store:remove_cache(root)

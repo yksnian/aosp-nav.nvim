@@ -47,6 +47,7 @@ local specs = {
   "spec.client_gate_spec",
   "spec.state_spec",
   "spec.module_index_spec",
+  "spec.index_cache_spec",
   "spec.closure_spec",
   "spec.jar_plan_spec",
   "spec.source_roots_plan_spec",

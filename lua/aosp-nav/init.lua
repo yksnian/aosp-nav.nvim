@@ -515,6 +515,67 @@ end
 -- standalone projects, and a warm scope is just a store read.
 local guard_attach = require("aosp-nav.java.guard_attach")
 local lazy_attach_hook_registered = false
+---AOSP checkout behind a jdt.ls client root (a window scope, or a lifted
+---common ancestor registered by workspace_adjust). The attach wrapper gets
+---the client root, while sessions/caches are keyed by the checkout.
+local function aosp_root_for_client(folder)
+  if type(folder) ~= "string" or folder == "" then
+    return nil
+  end
+  local root = jdtls_channel.active_root_for_workspace(folder)
+  if root == nil then
+    local ok, detected = pcall(ar.detect_aosp_root, folder, fs.is_dir, fs.is_file)
+    root = ok and detected or nil
+  end
+  return root
+end
+
+---Layer the derived java settings onto every shape jdt.ls may read at
+---initialize, WITHOUT dropping the start-only exclusions guard_attach.inject
+---already put there (exclusions are a union, not an overwrite).
+local function merge_java_settings(config, settings)
+  if type(config) ~= "table" or type(settings) ~= "table" then
+    return
+  end
+  local function merge(java)
+    for k, v in pairs(settings) do
+      if k ~= "import" then
+        java[k] = v
+      end
+    end
+    if type(settings.import) ~= "table" then
+      return
+    end
+    java.import = java.import or {}
+    for k, v in pairs(settings.import) do
+      if k ~= "exclusions" then
+        java.import[k] = v
+      end
+    end
+    local exclusions = java.import.exclusions or {}
+    for _, p in ipairs(settings.import.exclusions or {}) do
+      if not vim.tbl_contains(exclusions, p) then
+        exclusions[#exclusions + 1] = p
+      end
+    end
+    java.import.exclusions = exclusions
+  end
+  config.settings = config.settings or {}
+  config.settings.java = config.settings.java or {}
+  merge(config.settings.java)
+  config.init_options = config.init_options or {}
+  config.init_options.settings = config.init_options.settings or {}
+  config.init_options.settings.java = config.init_options.settings.java or {}
+  merge(config.init_options.settings.java)
+  if type(config.jdtls) == "table" then
+    config.jdtls.init_options = config.jdtls.init_options or {}
+    config.jdtls.init_options.settings = config.jdtls.init_options.settings
+      or config.init_options.settings
+    config.jdtls.init_options.settings.java = config.jdtls.init_options.settings.java or {}
+    merge(config.jdtls.init_options.settings.java)
+  end
+end
+
 local function guard_attach_deps()
   local function safe_log(msg)
     pcall(log.info, tostring(msg))
@@ -544,6 +605,38 @@ local function guard_attach_deps()
     end,
     schedule = vim.schedule,
     log = safe_log,
+    -- Start-settings gate: a scope whose full fragment is not derived yet
+    -- must not initialize jdt.ls with the start-only fragment. Wait for the
+    -- async scan (which writes the fragment), then layer it onto the config.
+    -- This keeps sourcePaths at project creation without doing the ~2 s
+    -- derivation on the first Java buffer's open path.
+    settings_pending = function(folder)
+      local root = aosp_root_for_client(folder)
+      return root ~= nil and session.ready_settings(root) == nil
+    end,
+    when_settings_ready = function(folder, cb)
+      local root = aosp_root_for_client(folder)
+      if root == nil then
+        cb()
+        return
+      end
+      -- Idempotent with the FileType autocmd; guarantees there IS a scan to
+      -- wait for, so wait_for never fires before the fragment is written.
+      pcall(session.run_for_scoped, root, effective_folder(root))
+      session.wait_for(root, cb)
+    end,
+    apply_settings = function(config)
+      local root = aosp_root_for_client(config and config.root_dir)
+      if root == nil then
+        return
+      end
+      local settings = session.ready_settings(root)
+      if type(settings) == "table" then
+        merge_java_settings(config, settings)
+      end
+    end,
+    defer = vim.defer_fn,
+    settings_timeout_ms = 4000,
   }
 end
 
@@ -1086,7 +1179,15 @@ end
 ---the window is the VS Code "workspace folder = AOSP" setup — the same base
 ---for sourcePaths, the invisible project and the stale-project heal.
 function M.jdtls_opts(opts)
-  local settings = M.jdtls_settings(nil)
+  -- A cold scope must NOT derive the full fragment here: this hook runs on
+  -- the first Java buffer's FileType load chain, and the ~2 s index decode
+  -- used to block the file from appearing. Use the cheap start-only fragment
+  -- and let guard_attach.wrap wait for the async scan before initialize.
+  local root = current_root()
+  local settings = nil
+  if root ~= nil then
+    settings = session.ready_settings(root) or session.start_only_settings(root)
+  end
   -- Hoisted to function scope: the root_dir hook (defined below) captures
   -- this table and injects start-only guard exclusions into it right before
   -- initialize, so it must be visible there even when settings was nil at
