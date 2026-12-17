@@ -265,6 +265,51 @@ function M.rebase_source_paths(rel_paths, folder, workspace, io_)
   return out
 end
 
+---A lifted workspace often links an AGGREGATE directory that holds several
+---independent git repos (lenovo/lgsi/build/core, frameworks/base, ...), each
+---with its own Java root one or more levels deeper. Injecting the aggregate
+---itself as one sourcePath makes jdt.ls infer packages from the repo root:
+---`The declared package "android.app" does not match the expected package
+---"frameworks.base.java.android.app"`. Discover the real Java roots instead.
+local java_root_cache = {} -- link target -> { abs paths }
+
+local function java_roots_under(target, io_)
+  local cached = java_root_cache[target]
+  if cached then
+    return cached
+  end
+  local out = {}
+  local list_dir = io_ and io_.list_dir
+  local is_dir = io_ and io_.is_dir
+  if type(list_dir) ~= "function" or type(is_dir) ~= "function" then
+    return out
+  end
+  local seen = {}
+  local queue = { { dir = pathutil.normalize(target), depth = 0 } }
+  local qi = 1
+  while qi <= #queue do
+    local job = queue[qi]
+    qi = qi + 1
+    for _, name in ipairs(list_dir(job.dir) or {}) do
+      if not SKIP_DIRS[name] and name:sub(1, 1) ~= "." then
+        local child = pathutil.join(job.dir, name)
+        if is_dir(child) then
+          if name == "java" or name == "kotlin" then
+            if not seen[child] then
+              seen[child] = true
+              out[#out + 1] = child
+            end
+          elseif job.depth < 5 then
+            queue[#queue + 1] = { dir = child, depth = job.depth + 1 }
+          end
+        end
+      end
+    end
+  end
+  java_root_cache[target] = out
+  return out
+end
+
 ---Source roots for the external symlinked directories that are visible from
 ---the lifted workspace. Without these the file's own class resolves (its
 ---URI is in the workspace) but sibling classes in the same vendor tree do
@@ -276,20 +321,26 @@ function M.linked_source_paths(root, workspace, io_, opts)
     return out
   end
   for _, link in ipairs(opts and opts.links or M.symlinked_dirs(root, io_, opts)) do
-    local rel = pathutil.relative(workspace, link.target)
-    if rel ~= nil then
-      if rel == "" then
-        rel = "."
-      end
-      local dup = false
-      for _, e in ipairs(out) do
-        if e.abs == link.target then
-          dup = true
-          break
+    local roots = java_roots_under(link.target, io_)
+    if #roots == 0 then
+      roots = { link.target } -- no Java root found: keep the old, broader root
+    end
+    for _, abs in ipairs(roots) do
+      local rel = pathutil.relative(workspace, abs)
+      if rel ~= nil then
+        if rel == "" then
+          rel = "."
         end
-      end
-      if not dup then
-        out[#out + 1] = { abs = link.target, rel = rel }
+        local dup = false
+        for _, e in ipairs(out) do
+          if e.abs == abs then
+            dup = true
+            break
+          end
+        end
+        if not dup then
+          out[#out + 1] = { abs = abs, rel = rel }
+        end
       end
     end
   end
