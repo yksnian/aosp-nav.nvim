@@ -625,4 +625,35 @@ t.describe("state Store scope settings", function()
     end
     os.execute("rm -rf '" .. tmp .. "'")
   end)
+
+  t.it("composite pushed-set keys round-trip beside legacy v1 keys", function()
+    local s = setup_store()
+    local root = "/aosp"
+    local wide = "v2\0/aosp/vendor/lgsi\0/home/user/android17"
+    local narrow = "v2\0/aosp\0/home/user/android17"
+    s:update(root, function(st)
+      st.sp_pushed = st.sp_pushed or {}
+      -- a v1 record (plain client root) must stay untouched and unreadable
+      st.sp_pushed["/home/user/android17"] = { "legacy/only/root" }
+      st.sp_pushed[wide] = { "lgsi/java", "vendor/link/src" }
+      st.sp_pushed[narrow] = { "frameworks/base/core/java" }
+      return st
+    end)
+    local st = s:load(root)
+    t.same_list(st.sp_pushed[wide], { "lgsi/java", "vendor/link/src" })
+    t.same_list(st.sp_pushed[narrow], { "frameworks/base/core/java" })
+    t.same_list(st.sp_pushed["/home/user/android17"], { "legacy/only/root" })
+
+    -- writing one scope keeps the other composite key AND the legacy key
+    s:update(root, function(next_st)
+      next_st.sp_pushed[narrow] = { "packages/modules/Conn/framework/java" }
+      return next_st
+    end)
+    st = s:load(root)
+    t.same_list(st.sp_pushed[wide], { "lgsi/java", "vendor/link/src" })
+    t.same_list(st.sp_pushed[narrow], { "packages/modules/Conn/framework/java" })
+    t.same_list(st.sp_pushed["/home/user/android17"], { "legacy/only/root" })
+    t.raw_eq(st.sp_pushed["v2\0/aosp/vendor/lgsi\0/home/user/other"], nil)
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
 end)

@@ -2699,7 +2699,8 @@ t.describe("E2E: window scope + live source-path sync", function()
   t.it("a shrunken selection removes the dropped roots server-side (B1)", function()
     local sel = require("aosp-nav.java.module_selection")
     local store = aosp_nav._store()
-    local dir_key = pathutil.normalize(AOSP)
+    -- v2 record: (pinned scope, client root); both are AOSP in this case.
+    local dir_key = "v2\0" .. pathutil.normalize(AOSP) .. "\0" .. pathutil.normalize(AOSP)
     shim.shim.clients = {}
     sel.set(store, AOSP, AOSP, { "frameworks/base/core/java", "frameworks/base/services/core" })
     local client = shim.make_jdtls_client(AOSP)
@@ -2763,6 +2764,163 @@ t.describe("E2E: window scope + live source-path sync", function()
     t.raw_eq(#removals(client), 2, "the second drop removes the root again")
     t.same_list(record(), { "frameworks/base/core/java" })
     sel.set(store, AOSP, AOSP, nil)
+  end)
+
+  t.it("a lifted scope switch does not delete the other scope's 137 roots", function()
+    -- Regression fixture for the lgsi lifted workspace: every window scope of
+    -- this checkout shares the same client root (the common ancestor). The
+    -- PRE-EXISTING record is a v1 plain client-root key written by the wide
+    -- scope before the upgrade; the root window must ignore it. If the v2
+    -- composite key were reverted to the old single key, prev_list would be
+    -- the wide scope's 137 roots, stale would become 137, and this test REDs
+    -- on the stale assertion (the 16-root cap only suppresses the removals).
+    local channel = require("aosp-nav.java.jdtls_channel")
+    local store = aosp_nav._store()
+    local S = session._state()
+    -- A real common ancestor: jdt.ls resolves sourcePaths relative to it and
+    -- root_matches_client() needs it to actually contain AOSP.
+    local lift = "/tmp"
+    local rel_prefix = pathutil.relative(lift, AOSP)
+    local wide_key = pathutil.normalize(lift) -- v1: bare client root
+    local root_key = "v2\0" .. pathutil.normalize(AOSP) .. "\0" .. pathutil.normalize(lift)
+
+    local function rels(prefix, n)
+      local out = {}
+      for i = 1, n do
+        out[i] = rel_prefix .. "/" .. prefix .. "/src" .. i
+      end
+      return out
+    end
+    local function abs_roots(prefix, n)
+      local out = {}
+      for i = 1, n do
+        out[i] = lift .. "/" .. prefix .. "/src" .. i
+      end
+      return out
+    end
+
+    S.sessions[AOSP] = nil
+    S.sp_pushed = {}
+    S.sp_pushed_lists = {}
+    shim.shim.clients = {}
+    channel._remove_calls = 0
+    local client = shim.make_jdtls_client(lift)
+    client.config.cmd = {} -- no -data: skip the crash probe in this fixture
+    shim.shim.clients = { client }
+    channel.register_workspace(AOSP, lift)
+    local root_rels = rels("root", 43)
+    store:update(AOSP, function(st)
+      st.sp_pushed = { [wide_key] = rels("wide", 137) }
+      return st
+    end)
+
+    local sess = {
+      phase = "ready",
+      folder = AOSP,
+      jars = {},
+      source_paths = { abs_paths = abs_roots("root", 43), rel_paths = {} },
+    }
+    -- The start fragment already carried these roots: no initial ordering
+    -- cycle, so any extra push can only come from a heal cascade.
+    client.config.init_options = {
+      settings = { java = { project = { sourcePaths = root_rels } } },
+    }
+    S.sessions[AOSP] = sess
+    session._apply_to_client(AOSP, sess, client)
+
+    local removals = 0
+    for _, r in ipairs(client.requests) do
+      if
+        r.method == "workspace/executeCommand"
+        and r.params.command == "java.project.removeFromSourcePath"
+      then
+        removals = removals + 1
+      end
+    end
+    t.raw_eq(
+      sess.sp_push.stale,
+      0,
+      "a legacy v1 record is NOT a 137-root shrink (this is the mutation canary)"
+    )
+    t.raw_eq(removals, 0, "no removeFromSourcePath command from the legacy record")
+    t.raw_eq(channel._remove_calls, 0, "the removal channel was never entered")
+
+    local pushes = 0
+    for _, n in ipairs(client.notifications) do
+      if n.method == "workspace/didChangeConfiguration" and n.params.settings.java.project then
+        pushes = pushes + 1
+      end
+    end
+    t.raw_eq(sess.sp_push.mode, "plain", "the start fragment already had sources: no cycle")
+    t.raw_eq(pushes, 1, "zero source cycles: no 6 s heal cascade either")
+    t.falsy(client.stopped, "the running jdt.ls is never stopped")
+
+    local st = store:load(AOSP)
+    t.raw_eq(#st.sp_pushed[wide_key], 137, "the legacy v1 key is left untouched")
+    t.raw_eq(#st.sp_pushed[root_key], 43, "the root window writes its own v2 record")
+    S.sessions[AOSP] = nil
+  end)
+
+  t.it("a real shrink of 3 roots under one scope still reaches removal", function()
+    -- Counterpart to the v1-key case: a genuine small shrink must NOT be
+    -- swallowed by the composite key or by the 16-root safety cap.
+    local channel = require("aosp-nav.java.jdtls_channel")
+    local store = aosp_nav._store()
+    local S = session._state()
+    local lift = "/tmp" -- a real ancestor of AOSP, as in the lifted workspace
+    local function abs_roots(prefix, n)
+      local out = {}
+      for i = 1, n do
+        out[i] = lift .. "/" .. prefix .. "/src" .. i
+      end
+      return out
+    end
+
+    S.sessions[AOSP] = nil
+    S.sp_pushed = {}
+    S.sp_pushed_lists = {}
+    shim.shim.clients = {}
+    channel._remove_calls = 0
+    local client = shim.make_jdtls_client(lift)
+    client.config.cmd = {}
+    shim.shim.clients = { client }
+    channel.register_workspace(AOSP, lift)
+    store:update(AOSP, function(st)
+      st.sp_pushed = {}
+      return st
+    end)
+
+    local function apply(roots)
+      local sess = {
+        phase = "ready",
+        folder = AOSP,
+        jars = {},
+        source_paths = { abs_paths = roots, rel_paths = {} },
+      }
+      S.sessions[AOSP] = sess
+      session._apply_to_client(AOSP, sess, client)
+      return sess
+    end
+
+    apply(abs_roots("small", 3))
+    t.raw_eq(channel._remove_calls, 0, "the first push records the three roots")
+    local sess = apply(abs_roots("small", 1))
+    t.raw_eq(sess.sp_push.stale, 2, "the same scope's real shrink is still a 2-root diff")
+    t.raw_eq(channel._remove_calls, 2, "both dropped roots are removed")
+
+    local removals = 0
+    for _, r in ipairs(client.requests) do
+      if
+        r.method == "workspace/executeCommand"
+        and r.params.command == "java.project.removeFromSourcePath"
+      then
+        removals = removals + 1
+      end
+    end
+    t.raw_eq(removals, 2, "the removals went over the LSP channel")
+    local root_key = "v2\0" .. pathutil.normalize(AOSP) .. "\0" .. pathutil.normalize(lift)
+    t.raw_eq(#store:load(AOSP).sp_pushed[root_key], 1, "the record now matches the plan")
+    S.sessions[AOSP] = nil
   end)
 
   t.it("adding and removing sourcePaths never stops the jdt.ls JVM", function()
