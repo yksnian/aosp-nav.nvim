@@ -832,6 +832,65 @@ t.describe("E2E: setup + java session", function()
     )
   end)
 
+  t.it("fragment-cache fast path skips index decode, jar plan and linked roots", function()
+    local session = require("aosp-nav.session")
+    local mi = require("aosp-nav.jar.module_index")
+    local jp = require("aosp-nav.jar.jar_plan")
+    local wr = require("aosp-nav.java.workspace_root")
+    local ic = require("aosp-nav.jar.index_cache")
+    shim._cwd = AOSP
+    shim.set_active_file(
+      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
+      "java"
+    )
+    -- Derive (or reuse) the v2 fragment and confirm it carries the live
+    -- inputs needed to restore a session without re-deriving them.
+    session._state().sessions[AOSP] = nil
+    t.truthy(aosp_nav.jdtls_settings(AOSP))
+    local I = session._settings_inputs(AOSP)
+    local record = aosp_nav._store():read_settings(AOSP, I.scope)
+    t.raw_eq(record.version, 2, "the fragment was upgraded to v2")
+    t.truthy(#record.jars > 0 and #record.sp > 0, "jars and source roots are persisted")
+
+    local counts = { index = 0, decode = 0, plan = 0, linked = 0 }
+    local real = {
+      index = mi.load_index,
+      decode = ic.decode,
+      plan = jp.compute_injected_jars,
+      linked = wr.linked_source_paths,
+    }
+    mi.load_index = function(...)
+      counts.index = counts.index + 1
+      return real.index(...)
+    end
+    ic.decode = function(...)
+      counts.decode = counts.decode + 1
+      return real.decode(...)
+    end
+    jp.compute_injected_jars = function(...)
+      counts.plan = counts.plan + 1
+      return real.plan(...)
+    end
+    wr.linked_source_paths = function(...)
+      counts.linked = counts.linked + 1
+      return real.linked(...)
+    end
+    -- A fresh nvim process: no settled session, but the disk fragment is warm.
+    session._state().sessions[AOSP] = nil
+    session.run_for(AOSP)
+    mi.load_index, ic.decode = real.index, real.decode
+    jp.compute_injected_jars, wr.linked_source_paths = real.plan, real.linked
+
+    local sess = session._state().sessions[AOSP]
+    t.raw_eq(sess.meta.source, "fragment-cache")
+    t.raw_eq(counts.index, 0, "a warm scan never decodes the soong index")
+    t.raw_eq(counts.decode, 0, "a warm scan never decodes the compact index")
+    t.raw_eq(counts.plan, 0, "a warm scan never computes the jar plan")
+    t.raw_eq(counts.linked, 0, "a warm scan never walks linked java roots")
+    t.raw_eq(#sess.jars, #record.jars, "the jar list is restored from the fragment")
+    t.truthy(sess.source_paths and #sess.source_paths.abs_paths > 0)
+  end)
+
   t.it("a running jdt.ls receives live settings + source-path sync", function()
     local session = require("aosp-nav.session")
     local client = shim.make_jdtls_client(AOSP)

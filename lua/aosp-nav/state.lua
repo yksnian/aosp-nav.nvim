@@ -30,6 +30,13 @@ local Store = {}
 Store.__index = Store
 M.Store = Store
 
+---Version stamped onto every derived start-settings fragment written below.
+---session.settings_base_key() carries the same number, so bumping it makes
+---every older record miss its key; the explicit field lets the reader reject
+---pre-v2 records even if a caller reuses an old key by hand.
+local SETTINGS_FRAGMENT_VERSION = 2
+M.SETTINGS_FRAGMENT_VERSION = SETTINGS_FRAGMENT_VERSION
+
 function Store.new(base_dir)
   return setmetatable({ base = base_dir }, Store)
 end
@@ -76,6 +83,17 @@ function Store:settings_file(root, scope)
     return pathutil.join(dir, "start-settings-" .. hash.djb2(scope) .. ".json")
   end
   return pathutil.join(dir, "start-settings.json")
+end
+
+---Disk cache for the Java roots found below an external symlink target.
+---Keyed by BOTH the checkout and the target: the same vendor tree linked
+---from two checkouts may carry a different set of roots after a local
+---vendor repo is added, and one checkout's cache must never feed another.
+function Store:java_roots_file(root, target)
+  return pathutil.join(
+    self:root_dir(root),
+    "java-roots-" .. hash.djb2(root) .. "|" .. hash.djb2(target) .. ".json"
+  )
 end
 
 ---Compact derived soong index cache (see jar/index_cache.lua).
@@ -359,6 +377,27 @@ local function cached_read(file, kind)
   return v, nil
 end
 
+---Read a cached java-root list for one target. `stamp` must equal the stamp
+---written with the list (target directory mtime); a changed tree is a miss.
+---Every failure is silent — a cache miss only costs a background walk.
+---@return table|nil roots absolute java-root paths
+function Store:read_java_roots(root, target, stamp)
+  local ok, v = pcall(cached_read, self:java_roots_file(root, target))
+  if
+    not ok
+    or type(v) ~= "table"
+    or v.target ~= target
+    or v.stamp ~= stamp
+    or type(v.roots) ~= "table"
+  then
+    return nil
+  end
+  if not check_string_list(v.roots) then
+    return nil
+  end
+  return v.roots
+end
+
 local function report_corrupt_file(file, err)
   local backup = backup_corrupt_file(file)
   local msg = string.format(
@@ -418,6 +457,24 @@ local function write_json_file(file, value)
     return nil, "cannot encode state for " .. file .. ": " .. tostring(encoded)
   end
   return write_raw_file(file, encoded)
+end
+
+---Atomically persist the java-root list for one target/stamp pair. Invalid
+---or unwritable payloads are ignored: the caller just re-walks next time.
+function Store:write_java_roots(root, target, stamp, roots)
+  if stamp == nil or type(roots) ~= "table" or not check_string_list(roots) then
+    return nil
+  end
+  self:ensure_dir()
+  local ok, err = pcall(write_json_file, self:java_roots_file(root, target), {
+    target = target,
+    stamp = stamp,
+    roots = roots,
+  })
+  if not ok then
+    return nil, err
+  end
+  return ok, err
 end
 
 ---Load the per-root state (an empty table when missing). NOT cached: the
@@ -659,10 +716,21 @@ function Store:migrate_legacy_settings(root)
 end
 
 ---Atomically write the cached start-settings fragment for one scope.
+---The version is stamped centrally so no caller can accidentally leave a
+---v2-shaped record (jars + sp) looking like an old v1 fragment. Callers that
+---do not supply jars/sp still get a versioned record, but session treats it
+---as a miss until the expensive derivation has run again.
 function Store:write_settings(root, value, scope)
   self:ensure_dir()
   local file = self:settings_file(root, scope)
-  local ok, err = write_json_file(file, value)
+  local payload = {}
+  if type(value) == "table" then
+    for k, v in pairs(value) do
+      payload[k] = v
+    end
+  end
+  payload.version = SETTINGS_FRAGMENT_VERSION
+  local ok, err = write_json_file(file, payload)
   if ok and scope ~= nil and scope ~= "" then
     self:migrate_legacy_settings(root)
     prune_scope_settings(self:root_dir(root))

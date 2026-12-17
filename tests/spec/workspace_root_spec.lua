@@ -232,6 +232,133 @@ t.describe("workspace_root: settings rebasing", function()
   end)
 end)
 
+t.describe("workspace_root: cached java roots", function()
+  local TARGET = "/tree/android17/vendor/lgsi"
+  local function links()
+    return { { link = AOSP .. "/vendor/link", target = TARGET } }
+  end
+
+  local function cached_store(root, target, stamp, roots)
+    local data = {}
+    if roots ~= nil then
+      data[root .. "\0" .. target] = { stamp = stamp, roots = roots }
+    end
+    return {
+      read_java_roots = function(_, r, tg, st)
+        local e = data[r .. "\0" .. tg]
+        if e ~= nil and e.stamp == st then
+          return e.roots
+        end
+        return nil
+      end,
+      write_java_roots = function(_, r, tg, st, rs)
+        data[r .. "\0" .. tg] = { stamp = st, roots = rs }
+        return true
+      end,
+    }
+  end
+
+  local function java_io()
+    local dirs = {
+      [TARGET] = { "frameworks", "out", ".git", "build" },
+      [TARGET .. "/frameworks"] = { "base" },
+      [TARGET .. "/frameworks/base"] = { "java", "tests" },
+      [TARGET .. "/frameworks/base/java"] = {},
+      [TARGET .. "/build"] = { "core" },
+      [TARGET .. "/build/core"] = { "kotlin" },
+      [TARGET .. "/build/core/kotlin"] = {},
+    }
+    local calls = 0
+    local stamp = 1000
+    return {
+      list_dir = function(p)
+        calls = calls + 1
+        return dirs[p]
+      end,
+      is_dir = function(p)
+        return dirs[p] ~= nil
+      end,
+      stat = function()
+        return { mtime_ms = stamp }
+      end,
+      calls = function()
+        return calls
+      end,
+      stamp = function()
+        return stamp
+      end,
+      bump = function()
+        stamp = stamp + 1
+      end,
+    }
+  end
+
+  t.it("opts.links is used without a second symlink walk", function()
+    wr._reset_java_root_cache()
+    local io_ = java_io()
+    local real = wr.symlinked_dirs
+    local walker_calls = 0
+    wr.symlinked_dirs = function()
+      walker_calls = walker_calls + 1
+      error("symlinked_dirs must not be called when links are supplied")
+    end
+    local ok, sp = pcall(wr.linked_source_paths, AOSP, ANCESTOR, io_, {
+      links = links(),
+      store = cached_store(AOSP, TARGET, io_.stamp(), nil),
+    })
+    wr.symlinked_dirs = real
+    t.truthy(ok, "linked_source_paths completes with the supplied links: " .. tostring(sp))
+    t.raw_eq(walker_calls, 0)
+    t.raw_eq(#sp, 2, "both java/kotlin roots are derived")
+  end)
+
+  t.it("a disk-cache hit does not walk the target", function()
+    wr._reset_java_root_cache()
+    local io_ = java_io()
+    local cached = { TARGET .. "/frameworks/base/java" }
+    local store = cached_store(AOSP, TARGET, io_.stamp(), cached)
+    local sp = wr.linked_source_paths(AOSP, ANCESTOR, io_, { links = links(), store = store })
+    t.raw_eq(io_.calls(), 0, "no list_dir on a disk hit")
+    t.raw_eq(#sp, 1)
+    t.raw_eq(sp[1].abs, cached[1])
+    t.raw_eq(sp[1].rel, "vendor/lgsi/frameworks/base/java")
+  end)
+
+  t.it("a changed target stamp triggers a fresh walk", function()
+    wr._reset_java_root_cache()
+    local io_ = java_io()
+    local store = cached_store(AOSP, TARGET, 1000, { TARGET .. "/stale/java" })
+    io_.bump()
+    local sp = wr.linked_source_paths(AOSP, ANCESTOR, io_, { links = links(), store = store })
+    t.truthy(io_.calls() > 0, "a stamped-out cache is re-walked")
+    t.raw_eq(sp[1].abs, TARGET .. "/frameworks/base/java", "the stale root is replaced")
+  end)
+
+  t.it("an out target is skipped without walking", function()
+    wr._reset_java_root_cache()
+    local io_ = java_io()
+    local before = io_.calls()
+    local sp = wr.linked_source_paths(AOSP, ANCESTOR, io_, {
+      links = { { link = AOSP .. "/out", target = TARGET .. "/out" } },
+      store = cached_store(AOSP, TARGET .. "/out", io_.stamp(), nil),
+    })
+    t.raw_eq(#sp, 0, "build output is not a source root")
+    t.raw_eq(io_.calls(), before, "no walk is paid for an out target")
+  end)
+
+  t.it("skip_bfs leaves the cold start fragment without unknown roots", function()
+    wr._reset_java_root_cache()
+    local io_ = java_io()
+    local sp = wr.linked_source_paths(AOSP, ANCESTOR, io_, {
+      links = links(),
+      store = cached_store(AOSP, TARGET, io_.stamp(), nil),
+      skip_bfs = true,
+    })
+    t.raw_eq(#sp, 0, "no synchronous BFS on the FileType path")
+    t.raw_eq(io_.calls(), 0)
+  end)
+end)
+
 t.describe("workspace_root: client isolation", function()
   t.it("only the registered checkout may use a lifted client", function()
     channel._reset_workspaces()

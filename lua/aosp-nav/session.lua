@@ -401,9 +401,12 @@ end
 ---directory). The AOSP root still owns jars/session/cache; only the LSP
 ---project layout changes. Called from BOTH settings construction sites so
 ---the start fragment and the live push stay byte-for-byte compatible.
+---@param opts table|nil { skip_java_roots_bfs = boolean } for the cold start
+---  fragment: use cached java roots only, never block FileType on a walk.
 ---@return table|nil source_paths paths relative to the jdt.ls client root
 ---@return table import_exclusions
-local function workspace_adjust(root, folder, sp, io_)
+local function workspace_adjust(root, folder, sp, io_, opts)
+  opts = opts or {}
   local cfg = S.deps.cfg()
   local exclusions = {}
   for _, p in ipairs(cfg._guard_exclusions or {}) do
@@ -433,14 +436,32 @@ local function workspace_adjust(root, folder, sp, io_)
   -- The linked directory itself also needs a source root: otherwise gd works
   -- for the open file (its URI is inside the workspace) but not for sibling
   -- classes in the same vendor tree.
-  for _, link in ipairs(workspace_root.linked_source_paths(root, ws, io_)) do
-    if not list_contains(rel, link.rel) then
-      rel[#rel + 1] = link.rel
+  -- The link set was already resolved by root_dir / workspace_root_for;
+  -- reusing it avoids a second (synchronous) symlink walk here. The store
+  -- carries the per-target java-root disk cache, so a second nvim process
+  -- never has to BFS the aggregate vendor tree again.
+  local links = nil
+  if S.deps.links_for then
+    local ok_links, got = pcall(S.deps.links_for, root)
+    if ok_links then
+      links = got
     end
-    if sp then
-      sp.abs_paths = sp.abs_paths or {}
-      if not list_contains(sp.abs_paths, link.abs) then
-        sp.abs_paths[#sp.abs_paths + 1] = link.abs
+  end
+  local ok_paths, linked = pcall(workspace_root.linked_source_paths, root, ws, io_, {
+    links = links,
+    store = S.deps.store,
+    skip_bfs = opts.skip_java_roots_bfs,
+  })
+  if ok_paths then
+    for _, link in ipairs(linked or {}) do
+      if not list_contains(rel, link.rel) then
+        rel[#rel + 1] = link.rel
+      end
+      if sp then
+        sp.abs_paths = sp.abs_paths or {}
+        if not list_contains(sp.abs_paths, link.abs) then
+          sp.abs_paths[#sp.abs_paths + 1] = link.abs
+        end
       end
     end
   end
@@ -1150,7 +1171,7 @@ end
 
 -- Version of the derived start-settings fragment stored on disk. Bump when
 -- build_settings() changes shape so old fragments are never replayed.
-local SETTINGS_CACHE_VERSION = 1
+local SETTINGS_CACHE_VERSION = 2
 
 local function sorted_copy(list)
   local out = {}
@@ -1209,6 +1230,12 @@ end
 ---One file per scope: a warm scope reads only its own ~100 KB fragment, not
 ---the whole 8-scope MRU document. The store's process cache keeps a repeated
 ---lookup inside one nvim from decoding even that file again.
+---
+---v2 records also carry the jar list and the absolute source roots so the
+---async scan can restore a settled session without re-deriving them. A v1
+---record has neither the version nor those fields and is a miss: the next
+---derivation writes a v2 record and the upgrade costs one cold re-plan.
+---@return table|nil record { key, scope, version, settings, jars, sp, mod, seed }
 local function cached_start_settings(root, base, scope)
   if base == nil or scope == nil or not S.deps or not S.deps.store then
     return nil
@@ -1221,18 +1248,24 @@ local function cached_start_settings(root, base, scope)
   if
     not ok
     or type(c) ~= "table"
+    or c.version ~= SETTINGS_CACHE_VERSION
     or c.key ~= base
     or c.scope ~= scope
     or type(c.settings) ~= "table"
+    or type(c.jars) ~= "table"
+    or type(c.sp) ~= "table"
   then
     return nil
   end
-  return c.settings
+  return c
 end
 
 ---Persist one derived fragment. No read-modify-write: the store prunes old
 ---scope files itself, so writing never re-encodes every other scope.
-local function save_start_settings(root, base, scope, settings)
+---jars and sp are the already-derived live-push inputs; they let a later
+---scan restore the session from this fragment without decoding the index
+---or recomputing the jar plan again.
+local function save_start_settings(root, base, scope, settings, jars, sp, extras)
   if base == nil or scope == nil or not S.deps or not S.deps.store then
     return
   end
@@ -1240,14 +1273,24 @@ local function save_start_settings(root, base, scope, settings)
   if type(store.write_settings) ~= "function" then
     return
   end
-  pcall(
-    store.write_settings,
-    store,
-    root,
-    { key = base, scope = scope, settings = settings },
-    scope
-  )
+  pcall(store.write_settings, store, root, {
+    key = base,
+    scope = scope,
+    settings = settings,
+    jars = jars or {},
+    sp = sp or {},
+    mod = extras and extras.mod or {},
+    seed = extras and extras.seed == true,
+    pmode = extras and extras.pmode or "cached",
+    skipped_outside = extras and extras.skipped_outside or 0,
+    dropped = extras and extras.dropped or 0,
+    rescued = extras and extras.rescued or 0,
+    unmapped = extras and extras.unmapped or {},
+    starved = extras and extras.starved or 0,
+  }, scope)
 end
+M._save_start_settings = save_start_settings
+M._cached_start_settings = cached_start_settings
 
 ---Compact-index disk IO for one root (see jar/index_cache). Plain-Lua
 ---callers without a store simply skip the disk cache and decode the JSON.
@@ -1308,8 +1351,10 @@ local function settings_inputs(root)
   local root_window = folder ~= nil
     and pathutil.relative(pathutil.normalize(folder), pathutil.normalize(root)) == ""
   local modules = nil
+  local explicit = nil
   if folder ~= nil then
-    modules = module_selection.get(S.deps.store:load(root), root, folder)
+    explicit = module_selection.get(S.deps.store:load(root), root, folder)
+    modules = explicit
     if modules == nil and root_window then
       -- root window: same derived defaults as the live scan (see _scan_root)
       modules = M.DEFAULT_ROOT_MODULES
@@ -1324,10 +1369,13 @@ local function settings_inputs(root)
     folder = folder,
     root_window = root_window,
     modules = modules,
+    explicit = explicit,
     base = settings_base_key(root, cfg, fhash, stamp, cache_ok),
     scope = settings_scope_key(root, folder, modules),
   }
 end
+
+M._settings_inputs = settings_inputs
 
 ---The full fragment already available (settled session or disk cache), else
 ---nil. NEVER triggers a derivation: the jdt.ls start gate uses this to decide
@@ -1342,7 +1390,8 @@ function M.ready_settings(root)
     return sess.settings_fragment
   end
   local I = settings_inputs(root)
-  return cached_start_settings(root, I.base, I.scope)
+  local cached = cached_start_settings(root, I.base, I.scope)
+  return cached and cached.settings or nil
 end
 
 ---Cheap START-ONLY fragment for a scope whose full fragment is not derived
@@ -1359,9 +1408,13 @@ function M.start_only_settings(root)
   root = pathutil.normalize(root)
   local I = settings_inputs(root)
   local io_ = fs.io()
-  -- In a lifted workspace the linked source roots and the "**/*" exclusion
-  -- are start-only too; workspace_adjust derives them without the index.
-  local rel, import_exclusions = workspace_adjust(root, I.folder, nil, io_)
+  -- In a lifted workspace the "**/*" exclusion is start-only too; it keeps
+  -- jdt.ls from importing the lifted common ancestor as one giant project.
+  -- Unknown java roots below external links are deliberately NOT walked
+  -- here: the async scan pushes them through the existing source cycle.
+  local rel, import_exclusions = workspace_adjust(root, I.folder, nil, io_, {
+    skip_java_roots_bfs = true,
+  })
   return jdtls_channel.build_settings(root, { source_paths = rel }, {
     import_exclusions = import_exclusions,
     autobuild_off = autobuild_off_for(root, I.folder, rel and #rel or 0),
@@ -1390,7 +1443,7 @@ function M.cached_java_settings(root)
   -- buffer is opening.
   local hit = cached_start_settings(root, I.base, I.scope)
   if hit then
-    return hit
+    return hit.settings
   end
   local cfg, jars, folder, modules, root_window = I.cfg, I.jars, I.folder, I.modules, I.root_window
   local base, scope = I.base, I.scope
@@ -1493,7 +1546,17 @@ function M.cached_java_settings(root)
   })
   -- Warm the next nvim process: its jdtls opts hook then reads this instead
   -- of decoding the soong index on the first Java file open.
-  save_start_settings(root, base, scope, fragment)
+  local explicit = folder and module_selection.get(S.deps.store:load(root), root, folder) or nil
+  save_start_settings(root, base, scope, fragment, plan_jars or {}, sp and sp.abs_paths or {}, {
+    mod = plan and plan.modules or eff_modules or {},
+    seed = root_window and explicit == nil,
+    pmode = plan and plan.mode or "cached",
+    skipped_outside = sp and sp.skipped_outside or 0,
+    dropped = plan and plan.dropped or 0,
+    rescued = plan and plan.rescued or 0,
+    unmapped = plan and plan.unmapped or {},
+    starved = plan and plan.starved or 0,
+  })
   return fragment
 end
 
@@ -1560,301 +1623,392 @@ function M._scan_root(root)
     end
   end
 
-  -- ------------------------------------------------------ scan miss --
-  -- No out / no soong jars used to abort here with phase=failed, which
-  -- starved sourcePaths, the Kotlin support files and the jdt.ls push. The
-  -- tree is still a valid AOSP checkout (root detection never depended on
-  -- out), so downgrade to source-only and continue the whole chain with an
-  -- EMPTY jar list. Two rules keep this safe:
-  --   * never write a jar cache (empty jars cannot pass is_cache_valid), and
-  --     never delete an existing cache either — out may come back.
-  --   * the live push carries jars=nil (no classpath change), never an empty
-  --     jar list — see apply_to_client_impl.
-  local source_only = false
-  if jars == nil then
-    local base_ok = fs.is_dir(pathutil.join(root, scanner.SOONG_BASES[1]))
-      or fs.is_dir(pathutil.join(root, scanner.SOONG_BASES[2]))
-    if not base_ok then
-      -- make-era tree or no build outputs at all
-      source_only = true
-    else
-      local engine = filters_mod.FilterEngine.new(ex, log)
-      local scanned = async.await(function(cb)
-        async.run(
-          function()
-            return scanner.scan_soong(root, defaults, engine, function(base)
-              return walk.scan_jars(base, {
-                on_dirs = function(n)
-                  if deps.status then
-                    deps.status.set(root, "scanning", 0, string.format("%d dirs", n))
-                  end
-                end,
-              })
-            end)
-          end,
-          cb,
-          function(err)
-            log("[aosp-nav] jar scan failed: " .. tostring(err))
-          end
-        )
-      end)
-      if scanned ~= nil then
-        jars = scanned.jars
-        stats = scanned.stats
-      end
-      if jars == nil or #jars == 0 then
-        source_only = true
-      end
-    end
-    -- :AospReset may have landed while the jar scan yielded above (or while
-    -- the cache probe was pending). BEFORE any write-back: the old code only
-    -- checked the epoch near the end, so a reset in this window let the dead
-    -- coroutine write a fresh jar cache and resurrect status/notifications.
-    if (S.epoch or 0) ~= epoch then
-      return
-    end
-    if source_only then
-      jars = {}
-      sess.phase = "source-only"
-      sess.source_only_stamp = stamp
-      if deps.status then
-        deps.status.set(root, "source-only", 0)
-      end
-      if deps.notify and notified_once(root, "source-only") then
-        deps.notify(
-          "[aosp-nav] no build outputs found; source-only mode — module sources are navigable, "
-            .. "build the tree (lunch + m) for cross-module jar navigation."
-        )
-      end
-    else
-      selector.apply_dir_priority(jars, defaults)
-      store:write_cache(root, {
-        version = cache_model.CACHE_VERSION,
-        filters_hash = fhash,
-        generated_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-        jars = jars,
-        build_mtime_ms = stamp,
-      })
-    end
-  end
-
-  -- ----------------------------------------------- module selection --
-  -- the effective scope (the VS Code workspace folder), NOT the raw cwd:
-  -- it decides the picker listing, the auto module selection and the
-  -- sourcePaths base. Root window = the whole tree.
-  local window_folder = effective_folder_for(root)
-  local root_window = window_folder ~= nil
-    and pathutil.relative(pathutil.normalize(window_folder), pathutil.normalize(root)) == ""
-
-  local g = store:load(root)
-  -- 选择按窗口 scope 存: 在别的 scope 里选过的模块不会跑进来 (反之亦然)。
-  local modules = window_folder and module_selection.get(g, root, window_folder) or nil
-
-  -- root-window defaults are DERIVED, not persisted: storing them would turn
-  -- them into an explicit selection and every later subtree window would stop
-  -- auto-selecting its own modules.
-  if modules == nil and root_window then
-    modules = M.DEFAULT_ROOT_MODULES
-    log(
-      "[aosp-nav] sourceRootModules: root window -> default frameworks/base/core/java + frameworks/base/services/core"
-    )
-    sess.seeded_defaults = true
-  end
-
-  -- NOTE: the old one-time "pick modules?" offer was dead code — the root
-  -- window seeds DEFAULT_ROOT_MODULES just above, so its `#modules == 0`
-  -- guard could never fire. It was removed rather than revived: an unsolicited
-  -- prompt is contrary to the quiet-by-default scope policy, and the module
-  -- picker remains available on demand via :AospModules.
-
-  -- ------------------------------------------------------- jar plan --
-  -- Pin the SOURCE ROOTS, not the jars. A root window must see every
-  -- implementation jar of the tree: Wifi lives in the mainline modules
-  -- (framework-wifi.jar / service-wifi.jar), which a closure over the
-  -- selected frameworks/base + Connectivity dirs never reaches — jumping
-  -- into a Wifi class then finds no definition at all ("No results
-  -- found"). An explicit selection is therefore NOT a jar filter: it only
-  -- scopes sourcePaths, and the jar list stays the full scanned set minus
-  -- the jars of the modules whose sources are injected. Subtree windows
-  -- (a module opened as its own workspace folder) keep the closure.
-  local jar_selection = root_window and {} or modules
-  local io_ = fs.io()
-  -- the soong java build index can be tens of MB: read it through the
-  -- event loop so the UI keeps breathing; the pure modules then consume
-  -- the text from memory (mi.load_index's process cache avoids re-decodes)
-  local deps_file = pathutil.join(root, "out/soong/module_bp_java_deps.json")
-  local index_raw = async.await(fs.read_file_maybe_async(deps_file))
-  local read_index = io_.read_file
-  if index_raw ~= nil then
-    read_index = function(p)
-      if p == deps_file then
-        return index_raw
-      end
-      return io_.read_file(p)
-    end
-  end
-  local load_index = function()
-    return mi.load_index(root, log, read_index, io_.decode, io_.stat, compact_index_opts(root))
-  end
-  local plan = jar_plan.compute_injected_jars(root, jar_selection or {}, jars, log, {
-    io = io_,
-    folder = window_folder,
-    import_exclusions = cfg._guard_exclusions or {},
-    load_index = load_index,
-    source_only = source_only,
-  })
-  jars = plan.jars
-  sess.jars = jars
-  sess.plan = plan
-  -- 用户显式选的模块如果在 jar 索引里找不到 (没构建/拼错), 注入会静默变少:
-  -- 每个 root 提示一次。auto/默认选择不提示 (那是树本身的状态, 面板里有计数)。
-  if modules ~= nil and not sess.seeded_defaults and deps.notify and #plan.unmapped > 0 then
-    local selected = {}
-    for _, d in ipairs(modules) do
-      selected[d] = true
-    end
-    local missing = 0
-    for _, d in ipairs(plan.unmapped) do
-      if selected[d] then
-        missing = missing + 1
-      end
-    end
-    if missing > 0 and notified_once(root, "unmapped") then
-      deps.notify(
-        string.format(
-          "[aosp-nav] %d selected module(s) have no built jars — nothing was injected for them. "
-            .. "Build the tree or re-pick (:AospModules).",
-          missing
-        )
-      )
-    end
-  end
-  sess.meta = {
-    at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-    source = from_cache and "cache" or "scan",
-    ms = math.floor((os.clock() - started_at) * 1000),
-    stats = stats,
-    verify = verify,
-  }
-
-  -- -------------------------------------------------- source paths --
-  local sp
-  if window_folder then
-    sp = source_paths.collect_desired(
-      cfg,
-      root,
-      window_folder,
-      modules,
-      io_,
-      load_index,
-      log,
-      deps.current_file and deps.current_file(root) or nil
-    )
-    sess.source_paths = sp
-    -- 三方根不走 sourcePaths 的事实只在 :Aosp 面板展示 (sp.third_party):
-    -- 用户改不了它, 弹窗只会变成噪音。
-  end
-
-  -- 源码根生效的模块, 它自己构建出的 jar 不该再留在 referencedLibraries:
-  -- 同一个类型 (WifiManager) 会同时出现在 framework/java 和 9 个
-  -- framework-wifi*.jar 里, jdt.ls 于是有两条定义可选。house policy 是删
-  -- 数据 (不是排序/先来后到), 所以把模块自身的 jar 从集合里剔除。
-  -- fallback (根窗口) 没有 plan.modules, 候选退回用户/默认的选择本身。
-  local drop_candidates = plan.modules
-  if plan.mode ~= "closure" then
-    drop_candidates = modules
-  end
-  if sp and #sp.rel_paths > 0 and drop_candidates and #drop_candidates > 0 then
-    local injected = {}
-    for _, m in ipairs(drop_candidates) do
-      for _, r in ipairs(sp.rel_paths) do
-        local rel_root = pathutil.relative(
-          pathutil.normalize(root),
-          pathutil.join(pathutil.normalize(window_folder), r)
-        )
-        if rel_root == m or (rel_root and rel_root:sub(1, #m + 1) == m .. "/") then
-          injected[#injected + 1] = m
-          break
+  -- ------------------------------------------- fragment fast path --
+  -- A warm scope already owns an EXACT derived fragment: its base key covers
+  -- filters + build stamp + jar-cache validity + guard exclusions + source
+  -- roots, and its scope key covers folder + client root + module picks.
+  -- Re-deriving it here used to block Neovim for 496-799 ms on every file
+  -- open (index decode + jar plan + sourcePaths + linked roots). Restore the
+  -- session from the record and skip straight to kotlin/apply/status.
+  -- A miss (including a legacy v1 record) falls through to the full path.
+  local fast = false
+  local plan = nil
+  if from_cache then
+    local I = settings_inputs(root)
+    local frag = cached_start_settings(root, I.base, I.scope)
+    if frag and #frag.jars > 0 then
+      jars = frag.jars
+      sess.jars = jars
+      sess.settings_fragment = frag.settings
+      local base_folder = pathutil.normalize(I.folder or root)
+      local rel_paths = {}
+      for _, abs in ipairs(frag.sp) do
+        local rel = pathutil.relative(base_folder, pathutil.normalize(abs))
+        if rel ~= nil then
+          rel_paths[#rel_paths + 1] = rel
         end
       end
+      sess.source_paths = {
+        abs_paths = frag.sp,
+        rel_paths = rel_paths,
+        skipped_outside = frag.skipped_outside or 0,
+        modules = I.modules or {},
+        module_source = "cached",
+        third_party = 0,
+      }
+      sess.folder = I.folder
+      -- Recompute the "derived defaults" flag at scan time: an earlier
+      -- cached_java_settings derivation may have been made under a different
+      -- explicit selection, and the panel/tests rely on the live answer.
+      sess.seeded_defaults = I.root_window and I.explicit == nil
+      if deps.status and I.folder then
+        deps.status.set_scope(root, I.folder)
+      end
+      -- A fragment written before the jar cache existed has no jar-plan
+      -- mode; reconstruct it from the same cheap scope inputs the derivation
+      -- used (root window keeps the full list, subtree builds a closure).
+      local plan_mode = frag.pmode
+      if plan_mode == nil or plan_mode == "" or plan_mode == "cached" then
+        plan_mode = I.root_window and "fallback" or "closure"
+      end
+      plan = {
+        -- Keep the derived mode (closure / fallback) so the panel and the
+        -- rescan summary keep describing the jar list itself; the cache
+        -- origin is recorded in meta.source and reason below.
+        mode = plan_mode,
+        jars = jars,
+        modules = frag.mod or {},
+        dropped = frag.dropped or 0,
+        rescued = frag.rescued or 0,
+        unmapped = frag.unmapped or {},
+        starved = frag.starved or 0,
+        expected = true,
+        reason = "fragment-cache",
+      }
+      sess.plan = plan
+      sess.meta = {
+        at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        source = "fragment-cache",
+        ms = math.floor((os.clock() - started_at) * 1000),
+        stats = stats,
+        verify = verify,
+      }
+      fast = true
     end
-    local kept, own_dropped, own_kept =
-      jar_plan.drop_module_jars(jars, root, injected, generated_opts_for(load_index, injected))
-    if own_dropped > 0 then
-      jars = kept
-      sess.jars = kept
-      sess.own_jars_dropped = own_dropped
+  end
+
+  -- Hoisted: the kotlin stage below needs the source-only flag even when
+  -- the derivation block was skipped by the fragment fast path.
+  local source_only = false
+
+  if not fast then
+    -- ------------------------------------------------------ scan miss --
+    -- No out / no soong jars used to abort here with phase=failed, which
+    -- starved sourcePaths, the Kotlin support files and the jdt.ls push. The
+    -- tree is still a valid AOSP checkout (root detection never depended on
+    -- out), so downgrade to source-only and continue the whole chain with an
+    -- EMPTY jar list. Two rules keep this safe:
+    --   * never write a jar cache (empty jars cannot pass is_cache_valid), and
+    --     never delete an existing cache either — out may come back.
+    --   * the live push carries jars=nil (no classpath change), never an empty
+    --     jar list — see apply_to_client_impl.
+    if jars == nil then
+      local base_ok = fs.is_dir(pathutil.join(root, scanner.SOONG_BASES[1]))
+        or fs.is_dir(pathutil.join(root, scanner.SOONG_BASES[2]))
+      if not base_ok then
+        -- make-era tree or no build outputs at all
+        source_only = true
+      else
+        local engine = filters_mod.FilterEngine.new(ex, log)
+        local scanned = async.await(function(cb)
+          async.run(
+            function()
+              return scanner.scan_soong(root, defaults, engine, function(base)
+                return walk.scan_jars(base, {
+                  on_dirs = function(n)
+                    if deps.status then
+                      deps.status.set(root, "scanning", 0, string.format("%d dirs", n))
+                    end
+                  end,
+                })
+              end)
+            end,
+            cb,
+            function(err)
+              log("[aosp-nav] jar scan failed: " .. tostring(err))
+            end
+          )
+        end)
+        if scanned ~= nil then
+          jars = scanned.jars
+          stats = scanned.stats
+        end
+        if jars == nil or #jars == 0 then
+          source_only = true
+        end
+      end
+      -- :AospReset may have landed while the jar scan yielded above (or while
+      -- the cache probe was pending). BEFORE any write-back: the old code only
+      -- checked the epoch near the end, so a reset in this window let the dead
+      -- coroutine write a fresh jar cache and resurrect status/notifications.
+      if (S.epoch or 0) ~= epoch then
+        return
+      end
+      if source_only then
+        jars = {}
+        sess.phase = "source-only"
+        sess.source_only_stamp = stamp
+        if deps.status then
+          deps.status.set(root, "source-only", 0)
+        end
+        if deps.notify and notified_once(root, "source-only") then
+          deps.notify(
+            "[aosp-nav] no build outputs found; source-only mode — module sources are navigable, "
+              .. "build the tree (lunch + m) for cross-module jar navigation."
+          )
+        end
+      else
+        selector.apply_dir_priority(jars, defaults)
+        store:write_cache(root, {
+          version = cache_model.CACHE_VERSION,
+          filters_hash = fhash,
+          generated_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+          jars = jars,
+          build_mtime_ms = stamp,
+        })
+      end
+    end
+
+    -- ----------------------------------------------- module selection --
+    -- the effective scope (the VS Code workspace folder), NOT the raw cwd:
+    -- it decides the picker listing, the auto module selection and the
+    -- sourcePaths base. Root window = the whole tree.
+    local window_folder = effective_folder_for(root)
+    local root_window = window_folder ~= nil
+      and pathutil.relative(pathutil.normalize(window_folder), pathutil.normalize(root)) == ""
+
+    local g = store:load(root)
+    -- 选择按窗口 scope 存: 在别的 scope 里选过的模块不会跑进来 (反之亦然)。
+    local modules = window_folder and module_selection.get(g, root, window_folder) or nil
+
+    -- root-window defaults are DERIVED, not persisted: storing them would turn
+    -- them into an explicit selection and every later subtree window would stop
+    -- auto-selecting its own modules.
+    if modules == nil and root_window then
+      modules = M.DEFAULT_ROOT_MODULES
       log(
-        string.format(
-          "[aosp-nav] jarPlan: dropped %d jar(s) built by modules whose source roots are injected"
-            .. (
-              own_kept > 0
-                and ("; kept " .. own_kept .. " implementation jar(s) for generated sources")
-              or ""
-            ),
-          own_dropped
+        "[aosp-nav] sourceRootModules: root window -> default frameworks/base/core/java + frameworks/base/services/core"
+      )
+      sess.seeded_defaults = true
+    end
+
+    -- NOTE: the old one-time "pick modules?" offer was dead code — the root
+    -- window seeds DEFAULT_ROOT_MODULES just above, so its `#modules == 0`
+    -- guard could never fire. It was removed rather than revived: an unsolicited
+    -- prompt is contrary to the quiet-by-default scope policy, and the module
+    -- picker remains available on demand via :AospModules.
+
+    -- ------------------------------------------------------- jar plan --
+    -- Pin the SOURCE ROOTS, not the jars. A root window must see every
+    -- implementation jar of the tree: Wifi lives in the mainline modules
+    -- (framework-wifi.jar / service-wifi.jar), which a closure over the
+    -- selected frameworks/base + Connectivity dirs never reaches — jumping
+    -- into a Wifi class then finds no definition at all ("No results
+    -- found"). An explicit selection is therefore NOT a jar filter: it only
+    -- scopes sourcePaths, and the jar list stays the full scanned set minus
+    -- the jars of the modules whose sources are injected. Subtree windows
+    -- (a module opened as its own workspace folder) keep the closure.
+    local jar_selection = root_window and {} or modules
+    local io_ = fs.io()
+    -- the soong java build index can be tens of MB: read it through the
+    -- event loop so the UI keeps breathing; the pure modules then consume
+    -- the text from memory (mi.load_index's process cache avoids re-decodes)
+    local deps_file = pathutil.join(root, "out/soong/module_bp_java_deps.json")
+    local index_raw = async.await(fs.read_file_maybe_async(deps_file))
+    local read_index = io_.read_file
+    if index_raw ~= nil then
+      read_index = function(p)
+        if p == deps_file then
+          return index_raw
+        end
+        return io_.read_file(p)
+      end
+    end
+    local load_index = function()
+      return mi.load_index(root, log, read_index, io_.decode, io_.stat, compact_index_opts(root))
+    end
+    plan = jar_plan.compute_injected_jars(root, jar_selection or {}, jars, log, {
+      io = io_,
+      folder = window_folder,
+      import_exclusions = cfg._guard_exclusions or {},
+      load_index = load_index,
+      source_only = source_only,
+    })
+    jars = plan.jars
+    sess.jars = jars
+    sess.plan = plan
+    -- 用户显式选的模块如果在 jar 索引里找不到 (没构建/拼错), 注入会静默变少:
+    -- 每个 root 提示一次。auto/默认选择不提示 (那是树本身的状态, 面板里有计数)。
+    if modules ~= nil and not sess.seeded_defaults and deps.notify and #plan.unmapped > 0 then
+      local selected = {}
+      for _, d in ipairs(modules) do
+        selected[d] = true
+      end
+      local missing = 0
+      for _, d in ipairs(plan.unmapped) do
+        if selected[d] then
+          missing = missing + 1
+        end
+      end
+      if missing > 0 and notified_once(root, "unmapped") then
+        deps.notify(
+          string.format(
+            "[aosp-nav] %d selected module(s) have no built jars — nothing was injected for them. "
+              .. "Build the tree or re-pick (:AospModules).",
+            missing
+          )
         )
+      end
+    end
+    sess.meta = {
+      at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+      source = from_cache and "cache" or "scan",
+      ms = math.floor((os.clock() - started_at) * 1000),
+      stats = stats,
+      verify = verify,
+    }
+
+    -- -------------------------------------------------- source paths --
+    local sp
+    if window_folder then
+      sp = source_paths.collect_desired(
+        cfg,
+        root,
+        window_folder,
+        modules,
+        io_,
+        load_index,
+        log,
+        deps.current_file and deps.current_file(root) or nil
+      )
+      sess.source_paths = sp
+      -- 三方根不走 sourcePaths 的事实只在 :Aosp 面板展示 (sp.third_party):
+      -- 用户改不了它, 弹窗只会变成噪音。
+    end
+
+    -- 源码根生效的模块, 它自己构建出的 jar 不该再留在 referencedLibraries:
+    -- 同一个类型 (WifiManager) 会同时出现在 framework/java 和 9 个
+    -- framework-wifi*.jar 里, jdt.ls 于是有两条定义可选。house policy 是删
+    -- 数据 (不是排序/先来后到), 所以把模块自身的 jar 从集合里剔除。
+    -- fallback (根窗口) 没有 plan.modules, 候选退回用户/默认的选择本身。
+    local drop_candidates = plan.modules
+    if plan.mode ~= "closure" then
+      drop_candidates = modules
+    end
+    if sp and #sp.rel_paths > 0 and drop_candidates and #drop_candidates > 0 then
+      local injected = {}
+      for _, m in ipairs(drop_candidates) do
+        for _, r in ipairs(sp.rel_paths) do
+          local rel_root = pathutil.relative(
+            pathutil.normalize(root),
+            pathutil.join(pathutil.normalize(window_folder), r)
+          )
+          if rel_root == m or (rel_root and rel_root:sub(1, #m + 1) == m .. "/") then
+            injected[#injected + 1] = m
+            break
+          end
+        end
+      end
+      local kept, own_dropped, own_kept =
+        jar_plan.drop_module_jars(jars, root, injected, generated_opts_for(load_index, injected))
+      if own_dropped > 0 then
+        jars = kept
+        sess.jars = kept
+        sess.own_jars_dropped = own_dropped
+        log(
+          string.format(
+            "[aosp-nav] jarPlan: dropped %d jar(s) built by modules whose source roots are injected"
+              .. (
+                own_kept > 0
+                  and ("; kept " .. own_kept .. " implementation jar(s) for generated sources")
+                or ""
+              ),
+            own_dropped
+          )
+        )
+      end
+    end
+
+    -- Final exit gate: user excludes (never the built-in defaults) apply to
+    -- the closure/fallback result too. sess.plan.jars is updated so the panel
+    -- and the rescan summary describe the list that is actually injected.
+    local filtered, exit_stats = exit_filter.apply(jars, root, cfg, log, { io = io_ })
+    if exit_stats.dropped > 0 then
+      jars = filtered
+      sess.jars = jars
+      if sess.plan then
+        sess.plan.jars = jars
+      end
+      sess.user_jars_dropped = exit_stats.dropped
+      sess.user_jars_kept = exit_stats.skipped
+    end
+    -- Keep the live push byte-for-byte aligned with the start fragment: sort
+    -- closure plans by dirPriority after the exit filter, before jdt.ls sees
+    -- the classpath. Full-tree plans were already sorted when cached.
+    if plan ~= nil and plan.mode == "closure" then
+      selector.apply_dir_priority(jars, defaults)
+      sess.jars = jars
+      if sess.plan then
+        sess.plan.jars = jars
+      end
+    end
+
+    -- ---------------------------------------------------- settings --
+    -- 根窗口 / sourcePaths > 100 一律关闭；jar 数与具体子树都不是增量 build
+    -- 的成本信号，其余范围保持 autobuild。live push 不切换，避免反复重建 classpath。
+    local autobuild_off = autobuild_off_for(root, window_folder, sp and #sp.rel_paths or 0)
+    sess.folder = window_folder
+    if deps.status and window_folder then
+      deps.status.set_scope(root, window_folder)
+    end
+    -- start fragment (opts hook / next jdt.ls start): sourcePaths are relative
+    -- to the jdt.ls client root (a lifted ancestor in the symlink case)
+    local rel_paths, import_exclusions = workspace_adjust(root, window_folder, sp, io_)
+    sess.settings_fragment = jdtls_channel.build_settings(root, {
+      jars = jars,
+      source_paths = rel_paths,
+    }, {
+      import_exclusions = import_exclusions,
+      autobuild_off = autobuild_off,
+    })
+    if not source_only then
+      -- The scan already derived the exact start fragment; persist it so the
+      -- NEXT nvim process does not repeat the synchronous ~2 s derivation in
+      -- its jdtls opts hook while the first Java buffer opens.
+      save_start_settings(
+        root,
+        settings_base_key(root, cfg, fhash, stamp, true),
+        settings_scope_key(root, window_folder, modules),
+        sess.settings_fragment,
+        jars,
+        sp and sp.abs_paths or {},
+        {
+          mod = plan and plan.modules or {},
+          seed = sess.seeded_defaults == true,
+          pmode = plan and plan.mode or "cached",
+          skipped_outside = sp and sp.skipped_outside or 0,
+          dropped = plan and plan.dropped or 0,
+          rescued = plan and plan.rescued or 0,
+          unmapped = plan and plan.unmapped or {},
+          starved = plan and plan.starved or 0,
+        }
       )
     end
-  end
-
-  -- Final exit gate: user excludes (never the built-in defaults) apply to
-  -- the closure/fallback result too. sess.plan.jars is updated so the panel
-  -- and the rescan summary describe the list that is actually injected.
-  local filtered, exit_stats = exit_filter.apply(jars, root, cfg, log, { io = io_ })
-  if exit_stats.dropped > 0 then
-    jars = filtered
-    sess.jars = jars
-    if sess.plan then
-      sess.plan.jars = jars
-    end
-    sess.user_jars_dropped = exit_stats.dropped
-    sess.user_jars_kept = exit_stats.skipped
-  end
-  -- Keep the live push byte-for-byte aligned with the start fragment: sort
-  -- closure plans by dirPriority after the exit filter, before jdt.ls sees
-  -- the classpath. Full-tree plans were already sorted when cached.
-  if plan ~= nil and plan.mode == "closure" then
-    selector.apply_dir_priority(jars, defaults)
-    sess.jars = jars
-    if sess.plan then
-      sess.plan.jars = jars
-    end
-  end
-
-  -- ---------------------------------------------------- settings --
-  -- 根窗口 / sourcePaths > 100 一律关闭；jar 数与具体子树都不是增量 build
-  -- 的成本信号，其余范围保持 autobuild。live push 不切换，避免反复重建 classpath。
-  local autobuild_off = autobuild_off_for(root, window_folder, sp and #sp.rel_paths or 0)
-  sess.folder = window_folder
-  if deps.status and window_folder then
-    deps.status.set_scope(root, window_folder)
-  end
-  -- start fragment (opts hook / next jdt.ls start): sourcePaths are relative
-  -- to the jdt.ls client root (a lifted ancestor in the symlink case)
-  local rel_paths, import_exclusions = workspace_adjust(root, window_folder, sp, io_)
-  sess.settings_fragment = jdtls_channel.build_settings(root, {
-    jars = jars,
-    source_paths = rel_paths,
-  }, {
-    import_exclusions = import_exclusions,
-    autobuild_off = autobuild_off,
-  })
-  if not source_only then
-    -- The scan already derived the exact start fragment; persist it so the
-    -- NEXT nvim process does not repeat the synchronous ~2 s derivation in
-    -- its jdtls opts hook while the first Java buffer opens.
-    save_start_settings(
-      root,
-      settings_base_key(root, cfg, fhash, stamp, true),
-      settings_scope_key(root, window_folder, modules),
-      sess.settings_fragment
-    )
-  end
-  -- No automatic project recreate here. The start fragment is used by the
-  -- next NATURAL jdt.ls start; the current server converges through the
-  -- ServiceReady-gated live push and its source cycle (see apply_to_client).
-  -- This keeps sourcePath edits from killing a live JVM, like VSCode.
+    -- No automatic project recreate here. The start fragment is used by the
+    -- next NATURAL jdt.ls start; the current server converges through the
+    -- ServiceReady-gated live push and its source cycle (see apply_to_client).
+    -- This keeps sourcePath edits from killing a live JVM, like VSCode.
+  end -- not fast: the fragment cache already supplied everything above
 
   -- :AospReset may have landed while the coroutine was scanning (there are
   -- yields above). Its write-backs must not resurrect a wiped session: the
@@ -1933,11 +2087,11 @@ function M._scan_root(root)
       "[aosp-nav] %s: injecting %d jar(s) [%s] from the %s full list (%d dropped, %d rescued, %d dangling) in %d ms",
       root,
       #jars,
-      plan.mode,
+      plan and plan.mode or "cached",
       from_cache and "cached" or "scanned",
-      plan.dropped,
-      plan.rescued,
-      #plan.unmapped,
+      plan and plan.dropped or 0,
+      plan and plan.rescued or 0,
+      plan and #plan.unmapped or 0,
       math.floor((os.clock() - started_at) * 1000)
     )
   )
