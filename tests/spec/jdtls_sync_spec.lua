@@ -960,3 +960,398 @@ t.describe("jdtls server_pid exact -data matching", function()
     t.falsy(channel._server_pid_matches(body, "/a/ws"))
   end)
 end)
+
+-- ---------------------------------------------------------------------------
+-- pushed-set identity: one jdt.ls client root can serve several window
+-- scopes of the same checkout (lifted workspace). The diff record must be
+-- keyed by (client id, scope, client root) in memory and by (scope, client
+-- root) on disk, so a wide scope's roots are never treated as stale by a
+-- narrow scope.
+-- ---------------------------------------------------------------------------
+t.describe("session: v2 pushed-set identity", function()
+  local session = require("aosp-nav.session")
+
+  local ROOT = "/home/user/android17/aosp"
+  local CLIENT_ROOT = "/home/user/android17"
+  local SCOPE = ROOT .. "/vendor/lgsi"
+
+  local function rel_roots(prefix, n)
+    local out = {}
+    for i = 1, n do
+      out[i] = prefix .. "/src" .. i
+    end
+    return out
+  end
+
+  local function abs_roots(base, prefix, n)
+    local out = {}
+    local rel = rel_roots(prefix, n)
+    for i, r in ipairs(rel) do
+      out[i] = base .. "/" .. r
+    end
+    return out
+  end
+
+  local function fake_store()
+    local data = {}
+    return {
+      data = data,
+      load = function(_, root)
+        return data[root] or {}
+      end,
+      update = function(_, root, fn)
+        data[root] = fn(data[root] or {})
+        return data[root]
+      end,
+      global_load = function()
+        return {}
+      end,
+      global_update = function(_, fn)
+        return fn({})
+      end,
+    }
+  end
+
+  local function make_client(id, root)
+    local client = {
+      id = id,
+      name = "jdtls",
+      config = { root_dir = root, cmd = {} },
+      notifications = {},
+      requests = {},
+    }
+    function client:notify(method, params)
+      self.notifications[#self.notifications + 1] = { method = method, params = params }
+    end
+    function client:request(method, params, cb)
+      self.requests[#self.requests + 1] = { method = method, params = params }
+      if cb then
+        cb(nil, {})
+      end
+    end
+    channel.mark_ready(client)
+    return client
+  end
+
+  -- Every case is a fresh fake nvim. Synchronous defer lets the full apply
+  -- (push -> stale diff -> removal chain -> heal) finish inside the test;
+  -- opts.async_defer keeps timers queued for the apply_gen gate test.
+  local function with_session_deps(scope, fn, opts)
+    opts = opts or {}
+    local store = fake_store()
+    local clients = {}
+    local logs = {}
+    local deferred = {}
+    local function flush_defer(ms, limit)
+      local ran, i = 0, 1
+      while i <= #deferred and (limit == nil or ran < limit) do
+        if ms == nil or deferred[i].ms == ms then
+          local item = table.remove(deferred, i)
+          item.cb()
+          ran = ran + 1
+        else
+          i = i + 1
+        end
+      end
+      return ran
+    end
+    local saved_vim = rawget(_G, "vim")
+    _G.vim = {
+      lsp = {
+        get_clients = function()
+          return clients
+        end,
+      },
+      defer_fn = function(cb, ms)
+        if opts.async_defer then
+          deferred[#deferred + 1] = { cb = cb, ms = ms }
+        else
+          cb()
+        end
+      end,
+      schedule = function(cb)
+        cb()
+      end,
+      tbl_contains = function(list, value)
+        for _, v in ipairs(list or {}) do
+          if v == value then
+            return true
+          end
+        end
+        return false
+      end,
+      log = { levels = { INFO = 20, WARN = 30, ERROR = 40 } },
+      notify = function() end,
+    }
+    local ok, err = pcall(function()
+      session.init({
+        cfg = function()
+          return {}
+        end,
+        store = store,
+        log = function(msg)
+          logs[#logs + 1] = tostring(msg)
+        end,
+        effective_folder = function()
+          return scope
+        end,
+        workspace_folders = function()
+          return { scope }
+        end,
+        schedule = function(cb)
+          cb()
+        end,
+      })
+      local S = session._state()
+      S.sessions = {}
+      S.sp_pushed = {}
+      S.sp_pushed_lists = {}
+      channel._reset_workspaces()
+      channel.register_workspace(ROOT, CLIENT_ROOT)
+      channel._remove_calls = 0
+      fn(store, clients, logs, deferred, flush_defer)
+    end)
+    _G.vim = saved_vim
+    if not ok then
+      error(err, 0)
+    end
+  end
+
+  local function apply(folder, abs, client, root)
+    local sess = {
+      phase = "ready",
+      folder = folder,
+      jars = { "/home/user/android17/out/framework.jar" },
+      source_paths = { abs_paths = abs, rel_paths = {} },
+    }
+    local S = session._state()
+    S.sessions[root] = sess
+    S.deps.effective_folder = function()
+      return folder
+    end
+    session._apply_to_client(root, sess, client)
+    return sess
+  end
+
+  ---A settled session with a plan but no apply yet (reapply test fixture).
+  local function seeded(root, folder)
+    local sess = {
+      phase = "ready",
+      folder = folder,
+      jars = { "/home/user/android17/out/framework.jar" },
+      source_paths = { abs_paths = abs_roots(folder, "src", 1), rel_paths = {} },
+    }
+    session._state().sessions[root] = sess
+    return sess
+  end
+
+  local function v2_key(scope, client_root)
+    return "v2\0" .. scope .. "\0" .. client_root
+  end
+
+  t.it("a wide scope and the root window never diff against each other", function()
+    with_session_deps(SCOPE, function(store, clients)
+      local client = make_client(9001, CLIENT_ROOT)
+      clients[1] = client
+      apply(SCOPE, abs_roots(CLIENT_ROOT, "lgsi", 137), client, ROOT)
+      t.raw_eq(channel._remove_calls, 0, "the first push has nothing to diff")
+
+      local sess = apply(ROOT, abs_roots(CLIENT_ROOT, "root", 43), client, ROOT)
+      t.raw_eq(sess.sp_push.stale, 0, "the v2 record of the other scope is not a shrink")
+      t.raw_eq(channel._remove_calls, 0, "no serial stale-root removal on scope switch")
+
+      local st = store:load(ROOT)
+      t.raw_eq(#st.sp_pushed[v2_key(SCOPE, CLIENT_ROOT)], 137, "wide record is untouched")
+      t.raw_eq(#st.sp_pushed[v2_key(ROOT, CLIENT_ROOT)], 43, "root window owns its own slot")
+    end)
+  end)
+
+  t.it("warm restart hits the v2 record; a v1 plain key is ignored", function()
+    with_session_deps(SCOPE, function(_store, clients)
+      local first = make_client(9101, CLIENT_ROOT)
+      clients[1] = first
+      apply(SCOPE, abs_roots(CLIENT_ROOT, "lgsi", 5), first, ROOT)
+
+      local restarted = make_client(9102, CLIENT_ROOT) -- new client id, same scope
+      clients[1] = restarted
+      local sess = apply(SCOPE, abs_roots(CLIENT_ROOT, "lgsi", 3), restarted, ROOT)
+      t.raw_eq(sess.sp_push.stale, 2, "the persisted v2 record survives a client restart")
+      t.raw_eq(channel._remove_calls, 2, "only the genuinely dropped roots are removed")
+    end)
+
+    with_session_deps(SCOPE, function(store, clients)
+      store:update(ROOT, function(st)
+        st.sp_pushed = { [CLIENT_ROOT] = rel_roots("legacy", 137) }
+        return st
+      end)
+      local client = make_client(9103, CLIENT_ROOT)
+      clients[1] = client
+      local sess = apply(SCOPE, abs_roots(CLIENT_ROOT, "root", 3), client, ROOT)
+      t.raw_eq(sess.sp_push.stale, 0, "a v1 record cannot be read as our pushed set")
+      t.raw_eq(channel._remove_calls, 0, "a missing v2 record never triggers bulk deletion")
+      t.same_list(store:load(ROOT).sp_pushed[CLIENT_ROOT], rel_roots("legacy", 137))
+    end)
+  end)
+
+  t.it("a small real shrink within one scope still removes exactly the extras", function()
+    with_session_deps(SCOPE, function(_store, clients)
+      local client = make_client(9201, CLIENT_ROOT)
+      clients[1] = client
+      apply(SCOPE, abs_roots(CLIENT_ROOT, "lgsi", 3), client, ROOT)
+      t.raw_eq(channel._remove_calls, 0)
+
+      local sess = apply(SCOPE, abs_roots(CLIENT_ROOT, "lgsi", 1), client, ROOT)
+      t.raw_eq(sess.sp_push.stale, 2)
+      t.raw_eq(channel._remove_calls, 2, "the 16-root cap does not affect normal shrinks")
+    end)
+  end)
+
+  t.it("more than 16 extras are logged, not removed, and the client stays up", function()
+    with_session_deps(SCOPE, function(store, clients, logs)
+      local client = make_client(9301, CLIENT_ROOT)
+      clients[1] = client
+      apply(SCOPE, abs_roots(CLIENT_ROOT, "lgsi", 20), client, ROOT)
+
+      local sess = apply(SCOPE, abs_roots(CLIENT_ROOT, "lgsi", 3), client, ROOT)
+      t.raw_eq(sess.sp_push.stale, 17, "the oversized diff is still visible")
+      t.raw_eq(channel._remove_calls, 0, "no removeFromSourcePath command is issued")
+      t.falsy(client.stopped, "the running jdt.ls is kept")
+      local body = table.concat(logs, "\n")
+      t.truthy(body:find("exceed the 16%-root limit", 1, false) ~= nil, "warning logged")
+      t.truthy(body:find(":Aosp!", 1, true) ~= nil, "explicit reload is suggested")
+      t.raw_eq(
+        #store:load(ROOT).sp_pushed[v2_key(SCOPE, CLIENT_ROOT)],
+        20,
+        "the record is not rewritten to a plan we did not apply"
+      )
+    end)
+  end)
+
+  t.it("a second attach of the same client and scope does not re-push", function()
+    with_session_deps(ROOT, function(_store, clients)
+      local client = make_client(9401, ROOT)
+      clients[1] = client
+      apply(ROOT, abs_roots(ROOT, "frameworks", 4), client, ROOT)
+      local before = #project_pushes(client)
+      t.raw_eq(before, 2, "one source cycle = two pushes")
+
+      channel._fire_attach(client)
+      t.raw_eq(#project_pushes(client), before, "same (client.id, scope) attach is a no-op")
+
+      local restarted = make_client(9402, ROOT)
+      clients[1] = restarted
+      channel._fire_attach(restarted)
+      t.raw_eq(#project_pushes(restarted), 2, "a restarted client is re-applied exactly once")
+      channel._fire_attach(restarted)
+      t.raw_eq(#project_pushes(restarted), 2, "its later attaches are ignored")
+    end)
+  end)
+
+  t.it("one lifted attach re-applies only the active root, then is idempotent", function()
+    with_session_deps(ROOT, function(store, clients)
+      channel._reset_workspaces()
+      local root_a = ROOT
+      local root_b = "/home/user/android17/other-checkout"
+      local ws = CLIENT_ROOT
+      -- Registered B first: A is the currently active checkout of this ws.
+      channel.register_workspace(root_b, ws)
+      channel.register_workspace(root_a, ws)
+      t.raw_eq(channel.active_root_for_workspace(ws), root_a)
+
+      local sess_a = seeded(root_a, root_a)
+      local sess_b = seeded(root_b, root_b)
+      local folders = { [root_a] = root_a, [root_b] = root_b }
+      session._state().deps.effective_folder = function(root)
+        return folders[root]
+      end
+
+      local client = make_client(9701, ws)
+      clients[1] = client
+      channel._fire_attach(client)
+
+      t.truthy(
+        sess_a.applied_clients and sess_a.applied_clients[client.id .. "\0" .. root_a],
+        "the active session claimed the client"
+      )
+      t.falsy(sess_b.applied_clients, "the sibling session was not re-applied")
+      local pushes = #project_pushes(client)
+      t.truthy(pushes > 0, "the active session pushed")
+      t.truthy(
+        store:load(root_a).sp_pushed[v2_key(root_a, ws)],
+        "the v2 record was written for the active root"
+      )
+
+      channel._fire_attach(client)
+      t.raw_eq(#project_pushes(client), pushes, "a second attach of the same client is a no-op")
+    end)
+  end)
+
+  t.it("a superseded apply's 6 s heal cannot cycle the newer client", function()
+    with_session_deps(ROOT, function(_store, clients, _logs, deferred, flush)
+      local client = make_client(9801, ROOT)
+      clients[1] = client
+      client.config.init_options = {
+        settings = { java = { project = { sourcePaths = rel_roots("frameworks", 3) } } },
+      }
+      -- Reuse ONE session: apply() replaces the session object, while the
+      -- stale heal captures the generation of the object it was spawned for.
+      local sess = seeded(ROOT, ROOT)
+      sess.source_paths = { abs_paths = abs_roots(ROOT, "frameworks", 3), rel_paths = {} }
+      session._apply_to_client(ROOT, sess, client)
+      local first_gen = sess.apply_gen
+      t.raw_eq(#deferred, 1)
+      t.raw_eq(deferred[1].ms, 6000, "the 6 s classpath heal was scheduled")
+
+      session._apply_to_client(ROOT, sess, client)
+      t.truthy(sess.apply_gen > first_gen, "the newer apply owns this session now")
+      t.raw_eq(#deferred, 2)
+
+      -- Force a stale classpath so an unguarded heal WOULD push a cycle.
+      local xml = table.concat({
+        '<classpathentry kind="lib" path="/home/user/android17/out/framework.jar"/>',
+      }, "\n")
+      local real_xml = channel.invisible_classpath_xml
+      channel.invisible_classpath_xml = function()
+        return xml
+      end
+      local ok, err = pcall(function()
+        local before = #project_pushes(client)
+        t.raw_eq(flush(6000, 1), 1, "the old heal callback ran")
+        t.raw_eq(#project_pushes(client), before, "old apply_gen: no source cycle")
+        t.raw_eq(flush(6000, 1), 1, "the current heal callback ran")
+        t.raw_eq(#project_pushes(client), before + 1, "current apply_gen cycles exactly once")
+      end)
+      channel.invisible_classpath_xml = real_xml
+      if not ok then
+        error(err, 0)
+      end
+    end, { async_defer = true })
+  end)
+
+  t.it("an in-tree attach re-applies only the longest-matching session", function()
+    with_session_deps(ROOT, function(store, clients)
+      channel._reset_workspaces() -- no lifted workspace registration
+      local child = ROOT .. "/packages/modules/Wifi"
+      local root_sess = seeded(ROOT, ROOT)
+      local wifi_sess = seeded(child, child)
+      session._state().deps.effective_folder = function(root)
+        return root
+      end
+
+      local client = make_client(9901, child)
+      clients[1] = client
+      channel._fire_attach(client)
+
+      t.truthy(
+        wifi_sess.applied_clients and wifi_sess.applied_clients[client.id .. "\0" .. child],
+        "the client's own scope was re-applied"
+      )
+      t.falsy(root_sess.applied_clients, "the enclosing root session was not pushed")
+      t.raw_eq(#project_pushes(client), 2, "only one source cycle reached the client")
+      t.truthy(
+        store:load(child).sp_pushed[v2_key(child, child)],
+        "the v2 record was written under the in-tree scope"
+      )
+    end)
+  end)
+end)

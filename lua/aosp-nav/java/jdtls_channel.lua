@@ -70,6 +70,11 @@ local navlog = require("aosp-nav.log")
 
 local M = {}
 
+---Test hook: number of removeFromSourcePath commands issued. The default
+---serial semantics are untouched; tests use this to assert that a scope
+---switch performs ZERO removals.
+M._remove_calls = 0
+
 ---Plain list membership (vim.tbl_contains without the vim dependency, so
 ---the cycle stays unit-testable under plain Lua).
 local function contains(list, val)
@@ -367,6 +372,14 @@ local attach_listeners = {} ---@type table<fun(client:table)>
 function M.on_jdtls_attach(fn)
   if type(fn) == "function" then
     attach_listeners[#attach_listeners + 1] = fn
+  end
+end
+
+---Test hook: deliver an attach to the registered listeners without a real
+---LspAttach autocmd (plain-Lua specs have no Neovim event loop).
+function M._fire_attach(client)
+  for _, fn in ipairs(attach_listeners) do
+    pcall(fn, client)
   end
 end
 
@@ -1168,6 +1181,7 @@ function M.remove_source_paths(client, paths, opts)
       return
     end
     local abs = paths[i]
+    M._remove_calls = M._remove_calls + 1
     -- exactly one of the response and the watchdog settles a call: the
     -- loser is ignored, or a late response would re-run the next removal
     local settled = false

@@ -64,8 +64,8 @@ local S = {
   active = 0,
   last_root = nil,
   notified = {}, -- root .. "\0" .. fact -> true (每个事实每 root 只提示一次)
-  sp_pushed = {}, -- client id .. "\0" .. root -> signature of the source set last pushed
-  sp_pushed_lists = {}, -- client id .. "\0" .. root -> { rel paths } last pushed (removal record; mirrored into the per-root store)
+  sp_pushed = {}, -- client.id .. "\0" .. v2 identity -> signature of the source set last pushed
+  sp_pushed_lists = {}, -- client.id .. "\0" .. v2 identity -> { rel paths } last pushed (removal record; mirrored into the per-root store)
   epoch = 0, -- bumped by reset(); in-flight scans check it before writing back
   deps = nil,
 }
@@ -468,6 +468,42 @@ local function client_root_dir(client)
   return nil
 end
 
+---Normalize a pinned window scope. pathutil.normalize("") is ".", so the
+---"no scope pinned" case keeps an explicit empty string (it must not
+---collapse into a fake relative scope).
+local function push_scope(sess)
+  local folder = sess and sess.folder
+  if folder == nil or folder == "" then
+    return ""
+  end
+  return pathutil.normalize(folder)
+end
+
+---Composite identity for the pushed-source record.
+---
+---A lifted workspace collapses every window scope of one checkout onto the
+---same jdt.ls client root (the common ancestor). Keying only by that root
+---made a wide scope's root list look "stale" to a narrow scope, which then
+---removed them one by one (137 serial commands, ~2 minutes). The persisted
+---part carries scope + client root; the in-memory part also carries the
+---client id so a warm restart cannot reuse another client's signature.
+---The "v2\0" prefix deliberately excludes v1 records (plain client-root
+---keys): a record we cannot identify is treated as absent, never as a
+---"remove everything" instruction.
+---@return table { scope, client_root, persisted_key, sig_key }
+local function push_identity(root, sess, client)
+  local scope = push_scope(sess)
+  local raw_root = client_root_dir(client)
+  local client_root = (raw_root == nil or raw_root == "") and "" or pathutil.normalize(raw_root)
+  local persisted_key = "v2\0" .. scope .. "\0" .. client_root
+  return {
+    scope = scope,
+    client_root = client_root,
+    persisted_key = persisted_key,
+    sig_key = tostring(client.id) .. "\0" .. persisted_key,
+  }
+end
+
 -- one source-cycle per jdt.ls client per nvim session: the empty-jar
 -- window costs a few seconds of jar-only resolution, so it must not
 -- repeat on every rescan / re-apply
@@ -497,8 +533,11 @@ end
 
 local function apply_to_client_impl(root, sess, client)
   local deps = S.deps
+  local identity = push_identity(root, sess, client)
   sess.applied_clients = sess.applied_clients or {}
-  sess.applied_clients[client.id] = true
+  -- Same client id can legitimately apply again after the window scope
+  -- changed; keep one claim per (client, scope) instead of one per client.
+  sess.applied_clients[client.id .. "\0" .. identity.scope] = true
   prune_cycle_done(client.id)
   -- One monotonically increasing token per apply. Every async continuation
   -- spawned below (push cycle, stale-root removal, heal) captures it and
@@ -590,7 +629,8 @@ local function apply_to_client_impl(root, sess, client)
     return table.concat(copy, "\n")
   end
   local sig = sp_signature(sp_rel)
-  local sig_key = client.id .. "\0" .. root
+  local sig_key = identity.sig_key
+  local persisted_key = identity.persisted_key
   local pushed_sig = S.sp_pushed[sig_key]
   local sp_changed = pushed_sig ~= nil and sig ~= nil and pushed_sig ~= sig
   -- source-only has no jar set to order and must not consume the one-shot
@@ -614,11 +654,15 @@ local function apply_to_client_impl(root, sess, client)
   -- also carry entries the user configured outside this plugin, and a full
   -- classpath diff would wrongly delete those. The record survives client
   -- rebuilds and nvim restarts through the per-root store.
-  local dir_key = dir and pathutil.normalize(dir) or nil
+  local dir_key = identity.client_root ~= "" and identity.client_root or nil
   local prev_list = S.sp_pushed_lists[sig_key]
+  -- The in-memory record is client-specific (fresh client id on restart);
+  -- the store record is shared across client ids but keyed by the v2
+  -- (scope, client root) pair. A missing record means "nothing to diff",
+  -- never "the project had every root and the plan dropped them all".
   if prev_list == nil and dir_key ~= nil and S.deps and S.deps.store then
     local st = S.deps.store:load(root)
-    prev_list = st.sp_pushed and st.sp_pushed[dir_key] or nil
+    prev_list = st.sp_pushed and st.sp_pushed[persisted_key] or nil
   end
   local extras = {}
   -- guard: a session WITHOUT a source-path plan (cache edge) must not look
@@ -639,6 +683,7 @@ local function apply_to_client_impl(root, sess, client)
     client_root = dir,
     rel = sp_rel and #sp_rel or 0,
     skipped = skipped,
+    stale = #extras,
     mode = sp_rel == nil and "jars-only" or (want_cycle and "cycle" or "plain"),
   }
   log(
@@ -665,7 +710,7 @@ local function apply_to_client_impl(root, sess, client)
     if dir_key ~= nil and S.deps and S.deps.store then
       S.deps.store:update(root, function(st)
         st.sp_pushed = st.sp_pushed or {}
-        st.sp_pushed[dir_key] = list
+        st.sp_pushed[persisted_key] = list
         return st
       end)
     end
@@ -681,15 +726,21 @@ local function apply_to_client_impl(root, sess, client)
   -- problem is repaired with another source cycle, and a different jar set
   -- is left for the next explicit reload (which reads the start fragment).
   -- No path from here stops the client.
-  local function schedule_heal()
+  local function schedule_heal(expected_gen)
     if sp_rel == nil or not (vim and vim.defer_fn) then
       return
     end
-    if not still_current() then
+    if not still_current() or sess.apply_gen ~= expected_gen then
       return
     end
     vim.defer_fn(function()
-      if not still_current() or jdtls_channel.client_for(root) ~= client then
+      -- A newer apply (or a new client attached after a heal/recreate) owns
+      -- the classpath now; this callback must not cycle it a second time.
+      if
+        not still_current()
+        or sess.apply_gen ~= expected_gen
+        or jdtls_channel.client_for(root) ~= client
+      then
         return
       end
       local xml = jdtls_channel.invisible_classpath_xml(client, dir)
@@ -726,6 +777,11 @@ local function apply_to_client_impl(root, sess, client)
   -- how to force a fresh project; never stop the JVM behind their back.
   sess.removal_attempts = sess.removal_attempts or {}
   local MAX_REMOVAL_ROUNDS = 2
+  -- A diff this large is not a module-selection shrink: it is a record from
+  -- another window scope (or a corrupted/legacy plan). Serial removals cost
+  -- ~150 ms each and churn a classpath we did not build. Keep the running
+  -- client and let the user reload explicitly instead.
+  local MAX_EXTRAS = 16
   local function report_stuck_removal()
     log(
       "[aosp-nav] stale source roots survive; keeping the running jdt.ls "
@@ -741,19 +797,42 @@ local function apply_to_client_impl(root, sess, client)
   end
 
   local function schedule_removals()
+    if #extras > MAX_EXTRAS then
+      log(
+        string.format(
+          "[aosp-nav] %d stale source roots under scope %s exceed the %d-root limit; "
+            .. "skipping bulk removal and keeping jdt.ls running (use :Aosp! to reload after a scope change)",
+          #extras,
+          identity.scope == "" and "(default)" or identity.scope,
+          MAX_EXTRAS
+        )
+      )
+      if S.deps.notify and notified_once(root, "source-removal-limit") then
+        pcall(
+          S.deps.notify,
+          string.format(
+            "[aosp-nav] A scope change left %d source roots unmanaged; keeping the running jdt.ls. "
+              .. "Run :Aosp! to reload the project explicitly.",
+            #extras
+          )
+        )
+      end
+      schedule_heal(gen)
+      return
+    end
     if #extras == 0 or dir == nil or not (vim and vim.defer_fn) then
       if sp_rel ~= nil and dir_key ~= nil then
         record_pushed(sp_rel)
       end
-      schedule_heal()
+      schedule_heal(gen)
       return
     end
     local abs_paths = {}
     for i, rel in ipairs(extras) do
       abs_paths[i] = pathutil.join(dir, rel)
     end
-    local round = (sess.removal_attempts[sig_key] or 0) + 1
-    sess.removal_attempts[sig_key] = round
+    local round = (sess.removal_attempts[persisted_key] or 0) + 1
+    sess.removal_attempts[persisted_key] = round
     log(
       string.format(
         "[aosp-nav] removing %d stale source root(s) (round %d/%d): %s",
@@ -812,7 +891,7 @@ local function apply_to_client_impl(root, sess, client)
               if round >= MAX_REMOVAL_ROUNDS and #failed_rel > 0 then
                 report_stuck_removal()
               else
-                schedule_heal()
+                schedule_heal(gen)
               end
               return
             end
@@ -827,7 +906,7 @@ local function apply_to_client_impl(root, sess, client)
                   if still_current() and sp_rel ~= nil then
                     record_pushed(sp_rel)
                   end
-                  schedule_heal()
+                  schedule_heal(gen)
                 end,
               })
               return
@@ -861,7 +940,7 @@ local function apply_to_client_impl(root, sess, client)
             if round >= MAX_REMOVAL_ROUNDS and next(still_present) ~= nil then
               report_stuck_removal()
             else
-              schedule_heal()
+              schedule_heal(gen)
             end
           end, 2500)
         end,
@@ -1005,7 +1084,7 @@ apply_to_client = function(root, sess, client)
   -- Mark the client as claimed now: several FileType/attach events can
   -- arrive before ServiceReady, and each would otherwise queue a delivery.
   sess.applied_clients = sess.applied_clients or {}
-  sess.applied_clients[client.id] = true
+  sess.applied_clients[client.id .. "\0" .. push_scope(sess)] = true
   jdtls_channel.when_ready(client, function()
     local ok, err = pcall(apply_to_client_impl, root, sess, client)
     if not ok then
@@ -1014,10 +1093,13 @@ apply_to_client = function(root, sess, client)
   end)
 end
 
----Every jdt.ls attach re-applies READY sessions whose root covers the
----client root (warm restarts: manual restart, :AospRescan!, crash
----recovery). The applied_clients guard keeps per-buffer attaches of the
----same client from re-pushing; a restart creates a new client id.
+---A jdt.ls attach re-applies exactly ONE settled session: the root that
+---currently owns the client's (possibly lifted) workspace, or — for an
+---in-tree client root — the closest matching root. Re-applying every
+---settled session made N sessions push to one client, which cascaded into
+---heal/create cycles and fresh attaches. The (client, scope) claim keeps
+---per-buffer attaches of the same client from re-pushing; a restart gets a
+---new client id and is re-applied once.
 register_attach_reapply = function()
   if attach_reapply_registered then
     return
@@ -1028,18 +1110,39 @@ register_attach_reapply = function()
     if dir == nil then
       return
     end
-    for root, sess in pairs(S.sessions) do
-      if
-        settled(root, sess)
-        and sess.jars
-        and not (sess.applied_clients and sess.applied_clients[client.id])
-        and jdtls_channel.root_matches_client(root, dir)
-      then
-        log("[aosp-nav] jdt.ls attached again; re-applying the live push for " .. root)
-        local ok, err = pcall(apply_to_client, root, sess, client)
-        if not ok then
-          log("[aosp-nav] warm re-apply failed: " .. tostring(err))
+    local active_root = jdtls_channel.active_root_for_workspace(dir)
+    if active_root == nil then
+      -- In-tree scopes are their own client root: pick the most specific
+      -- session instead of pushing every session whose root contains dir.
+      local best = nil
+      for root in pairs(S.sessions) do
+        if jdtls_channel.root_matches_client(root, dir) and (best == nil or #root > #best) then
+          best = root
         end
+      end
+      active_root = best
+    end
+    local sess = active_root and S.sessions[active_root]
+    if sess == nil then
+      return
+    end
+    -- A stale session from another window scope must not claim this client.
+    -- effective_folder_for() is pcall-protected by construction.
+    local current_scope = effective_folder_for(active_root) or ""
+    local scope = push_scope(sess)
+    if current_scope ~= scope then
+      return
+    end
+    if
+      settled(active_root, sess)
+      and sess.jars ~= nil
+      and not (sess.applied_clients and sess.applied_clients[client.id .. "\0" .. scope])
+      and jdtls_channel.root_matches_client(active_root, dir)
+    then
+      log("[aosp-nav] jdt.ls attached again; re-applying the live push for " .. active_root)
+      local ok, err = pcall(apply_to_client, active_root, sess, client)
+      if not ok then
+        log("[aosp-nav] warm re-apply failed: " .. tostring(err))
       end
     end
   end)
@@ -1929,6 +2032,13 @@ end
 ---epoch and have _scan_root compare it at its write-back points. Queued work
 ---is dropped as well, and the queue drains so a later run is not blocked by
 ---an orphan `running`/`inflight` marker.
+---Test hook: drive one live apply against an injected session/client without
+---running the jar scan. Production callers go through apply_to_client's
+---ServiceReady gate.
+M._apply_to_client = function(root, sess, client)
+  apply_to_client_impl(root, sess, client)
+end
+
 function M.reset()
   S.epoch = (S.epoch or 0) + 1
   for root in pairs(S.sessions) do
