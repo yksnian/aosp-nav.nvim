@@ -656,4 +656,97 @@ t.describe("state Store scope settings", function()
     t.raw_eq(st.sp_pushed["v2\0/aosp/vendor/lgsi\0/home/user/other"], nil)
     os.execute("rm -rf '" .. tmp .. "'")
   end)
+
+  t.it("v2 fragment records round-trip jars and absolute source roots", function()
+    local s = setup_store()
+    local root, scope = "/aosp", "v2"
+    s:write_settings(root, {
+      key = "base",
+      scope = scope,
+      settings = { java = { project = { sourcePaths = { "core/java" } } } },
+      jars = { "/aosp/out/framework.jar", "/aosp/out/core-oj.jar" },
+      sp = { "/aosp/frameworks/base/core/java", "/aosp/libcore/ojluni/src/main/java" },
+    }, scope)
+    local c = s:read_settings(root, scope)
+    t.raw_eq(c.version, 2, "the store stamps the fragment version centrally")
+    t.raw_eq(c.key, "base")
+    t.raw_eq(c.scope, scope)
+    t.same_list(c.jars, { "/aosp/out/framework.jar", "/aosp/out/core-oj.jar" })
+    t.same_list(c.sp, {
+      "/aosp/frameworks/base/core/java",
+      "/aosp/libcore/ojluni/src/main/java",
+    })
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
+
+  t.it("cached_start_settings rejects v1 fragments and accepts v2", function()
+    local s = setup_store()
+    local session = require("aosp-nav.session")
+    session.init({ store = s })
+    local root, scope, base = "/aosp", "v1-vs-v2", "base-key"
+    -- A pre-v2 record written verbatim (no version, no jars/sp).
+    require("aosp-nav.state")._write_json_file(s:settings_file(root, scope), {
+      key = base,
+      scope = scope,
+      settings = { java = {} },
+      jars = { "/aosp/out/framework.jar" },
+      sp = { "/aosp/core/java" },
+    })
+    t.raw_eq(session._cached_start_settings(root, base, scope), nil, "v1 is a cache miss")
+    s:write_settings(root, {
+      key = base,
+      scope = scope,
+      settings = { java = { project = { sourcePaths = { "core/java" } } } },
+      jars = { "/aosp/out/framework.jar" },
+      sp = { "/aosp/core/java" },
+    }, scope)
+    local c = session._cached_start_settings(root, base, scope)
+    t.truthy(c ~= nil, "v2 is a hit")
+    t.same_list(c.jars, { "/aosp/out/framework.jar" })
+    t.same_list(c.sp, { "/aosp/core/java" })
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
+
+  t.it("save_start_settings persists pmode and panel counters verbatim", function()
+    local s = setup_store()
+    local session = require("aosp-nav.session")
+    session.init({ store = s })
+    local root, scope = "/aosp", "counters"
+    session._save_start_settings(root, "base", scope, { java = {} }, {
+      "/aosp/out/framework.jar",
+    }, { "/aosp/frameworks/base/core/java" }, {
+      mod = { "frameworks/base" },
+      seed = true,
+      pmode = "closure",
+      skipped_outside = 4,
+      dropped = 7,
+      rescued = 3,
+      unmapped = { "frameworks/base/unbuilt" },
+      starved = 2,
+    })
+    local c = s:read_settings(root, scope)
+    t.raw_eq(c.version, 2)
+    t.raw_eq(c.pmode, "closure", "the jar-plan mode survives the save/read round-trip")
+    t.raw_eq(c.skipped_outside, 4)
+    t.raw_eq(c.dropped, 7)
+    t.raw_eq(c.rescued, 3)
+    t.raw_eq(c.unmapped[1], "frameworks/base/unbuilt")
+    t.raw_eq(c.starved, 2)
+    t.same_list(c.sp, { "/aosp/frameworks/base/core/java" })
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
+
+  t.it("java-roots disk cache round-trips and invalidates on stamp change", function()
+    local s = setup_store()
+    local root, target = "/aosp", "/tree/vendor/lgsi"
+    t.raw_eq(s:read_java_roots(root, target, 1000), nil)
+    local roots = { target .. "/frameworks/base/java", target .. "/build/core/java" }
+    t.raw_eq(s:write_java_roots(root, target, 1000, roots), true)
+    t.same_list(s:read_java_roots(root, target, 1000), roots)
+    t.raw_eq(s:read_java_roots(root, target, 2000), nil, "a changed target stamp is a miss")
+    t.raw_eq(s:read_java_roots(root, target .. "/other", 1000), nil, "a different target is a miss")
+    -- Per-checkout isolation: the same target under another root has no cache.
+    t.raw_eq(s:read_java_roots("/other-aosp", target, 1000), nil)
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
 end)

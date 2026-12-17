@@ -271,43 +271,158 @@ end
 ---itself as one sourcePath makes jdt.ls infer packages from the repo root:
 ---`The declared package "android.app" does not match the expected package
 ---"frameworks.base.java.android.app"`. Discover the real Java roots instead.
-local java_root_cache = {} -- link target -> { abs paths }
+local java_root_cache = {} -- link target -> { stamp=..., roots={ abs paths } }
 
-local function java_roots_under(target, io_)
-  local cached = java_root_cache[target]
-  if cached then
-    return cached
+---Invalidate the process-level java-root cache (tests / cache reset).
+function M._reset_java_root_cache()
+  java_root_cache = {}
+end
+
+---mtime of a link target directory, in milliseconds. io_.stat is fs.stat in
+---production and an injected fake in tests; a target without a usable stat
+---simply cannot use the disk cache (its roots are still walked in memory).
+local function target_stamp(target, io_)
+  if io_ == nil or type(io_.stat) ~= "function" then
+    return nil
   end
+  local ok, st = pcall(io_.stat, target)
+  if not ok or type(st) ~= "table" then
+    return nil
+  end
+  if type(st.mtime_ms) == "number" then
+    return st.mtime_ms
+  end
+  if type(st.mtime) == "table" and type(st.mtime.sec) == "number" then
+    return math.floor(st.mtime.sec * 1000 + (st.mtime.nsec or 0) / 1e6)
+  end
+  return nil
+end
+
+---Process cache first, then the per-target disk cache written by a previous
+---nvim process (or by the async prewarm). Returns nil on any miss.
+local function read_cached_roots(root, target, stamp, store)
+  if stamp ~= nil and root ~= nil and store and type(store.read_java_roots) == "function" then
+    local ok, roots = pcall(store.read_java_roots, store, root, target, stamp)
+    if ok and type(roots) == "table" then
+      java_root_cache[target] = { stamp = stamp, roots = roots }
+      return roots
+    end
+  end
+  local cached = java_root_cache[target]
+  if cached ~= nil and (stamp == nil or cached.stamp == stamp) then
+    return cached.roots
+  end
+  return nil
+end
+
+local function persist_roots(root, target, stamp, store, roots)
+  java_root_cache[target] = { stamp = stamp, roots = roots }
+  if stamp ~= nil and root ~= nil and store and type(store.write_java_roots) == "function" then
+    pcall(store.write_java_roots, store, root, target, stamp, roots)
+  end
+end
+
+---Bounded BFS below an aggregate link target. `java`/`kotlin` directories are
+---the real source roots; everything else is traversed at most 5 levels deep.
+---Split into step(budget) so the async prewarm can spread a huge target
+---(frameworks/, out-adjacent trees) across several event-loop turns.
+local function java_roots_stepper(target, io_)
   local out = {}
   local list_dir = io_ and io_.list_dir
   local is_dir = io_ and io_.is_dir
   if type(list_dir) ~= "function" or type(is_dir) ~= "function" then
-    return out
+    return function()
+      return true
+    end, function()
+      return out
+    end
   end
   local seen = {}
   local queue = { { dir = pathutil.normalize(target), depth = 0 } }
   local qi = 1
-  while qi <= #queue do
-    local job = queue[qi]
-    qi = qi + 1
-    for _, name in ipairs(list_dir(job.dir) or {}) do
-      if not SKIP_DIRS[name] and name:sub(1, 1) ~= "." then
-        local child = pathutil.join(job.dir, name)
-        if is_dir(child) then
-          if name == "java" or name == "kotlin" then
-            if not seen[child] then
-              seen[child] = true
-              out[#out + 1] = child
+  local function step(budget)
+    budget = budget or 64
+    local processed = 0
+    while qi <= #queue and processed < budget do
+      local job = queue[qi]
+      qi = qi + 1
+      for _, name in ipairs(list_dir(job.dir) or {}) do
+        processed = processed + 1
+        if not SKIP_DIRS[name] and name:sub(1, 1) ~= "." then
+          local child = pathutil.join(job.dir, name)
+          if is_dir(child) then
+            if name == "java" or name == "kotlin" then
+              if not seen[child] then
+                seen[child] = true
+                out[#out + 1] = child
+              end
+            elseif job.depth < 5 then
+              queue[#queue + 1] = { dir = child, depth = job.depth + 1 }
             end
-          elseif job.depth < 5 then
-            queue[#queue + 1] = { dir = child, depth = job.depth + 1 }
           end
         end
       end
     end
+    return qi > #queue
   end
-  java_root_cache[target] = out
-  return out
+  local function result()
+    return out
+  end
+  return step, result
+end
+
+---Sliced variant used by the idle prewarm: a disk/process cache hit is an
+---instant (already done) walker, a miss walks in bounded directory entries.
+---@return function step(budget) -> done:boolean, function result() -> roots
+function M.java_roots_walker(root, target, io_, store)
+  local stamp = target_stamp(target, io_)
+  local hit = read_cached_roots(root, target, stamp, store)
+  if hit then
+    return function()
+      return true
+    end, function()
+      return hit
+    end
+  end
+  local step, result = java_roots_stepper(target, io_)
+  local function sliced(budget)
+    local done = step(budget)
+    if done then
+      persist_roots(root, target, stamp, store, result())
+    end
+    return done
+  end
+  return sliced, result
+end
+
+---Synchronous variant for the derivation paths. `opts.skip_bfs` means "use
+---a cached answer if one exists, otherwise return nothing": the cold start
+---fragment deliberately omits unknown source roots instead of blocking
+---FileType on a multi-second walk (the live source cycle heals them later).
+local function java_roots_under_cached(root, target, io_, store, opts)
+  opts = opts or {}
+  local stamp = target_stamp(target, io_)
+  local hit = read_cached_roots(root, target, stamp, store)
+  if hit then
+    return hit
+  end
+  if opts.skip_bfs then
+    return {}
+  end
+  local step, result = java_roots_stepper(target, io_)
+  while not step(math.huge) do
+  end
+  local roots = result()
+  persist_roots(root, target, stamp, store, roots)
+  return roots
+end
+
+---Never treat build output (or any other globally skipped directory) as a
+---source-root target: linking out/ directly used to walk the whole build
+---tree for no injectable Java roots.
+local function skipped_target(target)
+  local name = pathutil.normalize(target):match("([^/]+)$")
+  return name ~= nil and SKIP_DIRS[name] == true
 end
 
 ---Source roots for the external symlinked directories that are visible from
@@ -321,25 +436,28 @@ function M.linked_source_paths(root, workspace, io_, opts)
     return out
   end
   for _, link in ipairs(opts and opts.links or M.symlinked_dirs(root, io_, opts)) do
-    local roots = java_roots_under(link.target, io_)
-    if #roots == 0 then
-      roots = { link.target } -- no Java root found: keep the old, broader root
-    end
-    for _, abs in ipairs(roots) do
-      local rel = pathutil.relative(workspace, abs)
-      if rel ~= nil then
-        if rel == "" then
-          rel = "."
-        end
-        local dup = false
-        for _, e in ipairs(out) do
-          if e.abs == abs then
-            dup = true
-            break
+    if not skipped_target(link.target) then
+      local roots =
+        java_roots_under_cached(root, link.target, io_, opts and opts.store or nil, opts)
+      if #roots == 0 and not (opts and opts.skip_bfs) then
+        roots = { link.target } -- no Java root found: keep the old, broader root
+      end
+      for _, abs in ipairs(roots) do
+        local rel = pathutil.relative(workspace, abs)
+        if rel ~= nil then
+          if rel == "" then
+            rel = "."
           end
-        end
-        if not dup then
-          out[#out + 1] = { abs = abs, rel = rel }
+          local dup = false
+          for _, e in ipairs(out) do
+            if e.abs == abs then
+              dup = true
+              break
+            end
+          end
+          if not dup then
+            out[#out + 1] = { abs = abs, rel = rel }
+          end
         end
       end
     end

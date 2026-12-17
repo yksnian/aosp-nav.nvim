@@ -232,6 +232,58 @@ local function is_checkout_path(root)
   return ok and detected ~= nil
 end
 
+-- Java roots below each external link are the other expensive fact: a
+-- single aggregate target (lgsi -> project/aosp/frameworks) can take >1 s
+-- to BFS. Resolve it in bounded slices AFTER the link map is ready, so it
+-- never sits in the FileType synchronous chain. Results are persisted by
+-- workspace_root.java_roots_walker into the per-target disk cache, which is
+-- what makes the next nvim process cheap.
+local java_root_jobs = {} -- root -> queued {step, result} walkers
+local java_prewarmed_roots = {} -- root -> true
+local JAVA_ROOTS_SLICE = 96 -- directory entries per event-loop turn
+
+---@return boolean true when background work was scheduled
+local function schedule_java_roots_prewarm(root, links)
+  if root == nil or root == "" or links == nil or #links == 0 then
+    return false
+  end
+  if C.store == nil or vim == nil or type(vim.defer_fn) ~= "function" then
+    return false
+  end
+  root = pathutil.normalize(root)
+  if java_prewarmed_roots[root] then
+    return false
+  end
+  java_prewarmed_roots[root] = true
+  local jobs = {}
+  local io_ = fs.io()
+  for _, link in ipairs(links) do
+    local step, result = workspace_root.java_roots_walker(root, link.target, io_, C.store)
+    jobs[#jobs + 1] = { step = step, result = result }
+  end
+  local idx = 1
+  java_root_jobs[root] = jobs
+  local function slice()
+    local job = jobs[idx]
+    if job == nil then
+      java_root_jobs[root] = nil
+      return
+    end
+    local done = job.step(JAVA_ROOTS_SLICE)
+    if done then
+      idx = idx + 1
+    end
+    if idx > #jobs then
+      java_root_jobs[root] = nil
+      return
+    end
+    vim.defer_fn(slice, 0)
+  end
+  vim.defer_fn(slice, 0)
+  return true
+end
+M._schedule_java_roots_prewarm = schedule_java_roots_prewarm
+
 ---Return a checkout's out-of-tree symlink map, completing a slice-driven
 ---prewarm synchronously if one is in flight. A caller that reaches here is
 ---about to make a correctness decision (claim an out-of-tree document) and
@@ -250,12 +302,14 @@ local function links_for_root(root)
       end
       symlink_links[root] = result()
       symlink_walkers[root] = nil
+      schedule_java_roots_prewarm(root, symlink_links[root])
     elseif not is_checkout_path(root) then
       -- remember the empty set: retrying the guard on every lookup is cheap,
       -- but retrying the WALK is what used to stall startup.
       symlink_links[root] = {}
     else
       symlink_links[root] = workspace_root.symlinked_dirs(root, fs.io())
+      schedule_java_roots_prewarm(root, symlink_links[root])
     end
   end
   return symlink_links[root]
@@ -297,6 +351,7 @@ local function schedule_symlink_prewarm(root)
     if done then
       symlink_links[root] = walker[2]()
       symlink_walkers[root] = nil
+      schedule_java_roots_prewarm(root, symlink_links[root])
     else
       vim.defer_fn(slice, 0)
     end
@@ -310,6 +365,8 @@ local function clear_symlink_cache()
   symlink_links = {}
   prewarmed_roots = {}
   symlink_walkers = {}
+  java_root_jobs = {}
+  java_prewarmed_roots = {}
   built_subtrees_cache = {}
 end
 M._clear_symlink_cache = clear_symlink_cache
@@ -686,6 +743,11 @@ function M.setup(opts)
     workspace_folders = workspace_folders,
     root_for = root_for,
     workspace_root_for = workspace_root_for,
+    -- Reuse the memoized link map in the session's workspace_adjust instead
+    -- of walking the checkout a second time for every settings build.
+    links_for = function(root)
+      return links_for_root(root)
+    end,
     effective_folder = effective_folder,
     -- source-only mode derives module source roots from the active file when
     -- there is no build index; the root window has no other module signal.

@@ -43,6 +43,7 @@ local specs = {
   "spec.scope_spec",
   "spec.module_selection_spec",
   "spec.jdtls_sync_spec",
+  "spec.session_fastpath_spec",
   "spec.jvm_lifecycle_spec",
   "spec.client_gate_spec",
   "spec.state_spec",
