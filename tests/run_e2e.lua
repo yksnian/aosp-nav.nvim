@@ -4733,5 +4733,184 @@ t.describe("E2E: generated-source modules keep AIDL implementation jars", functi
   end)
 end)
 
+-- ---------------------------------------------------------------------------
+-- External-link ownership. A vendor directory linked into a checkout has a
+-- canonical path outside it. Both the lexical alias (the reported client)
+-- and the canonical name (nvim canonicalizes the buffer on :edit) must reach
+-- the same checkout, module_root, session and own source root. An explicit
+-- android_root must still reject an unrelated plain Java project.
+-- ---------------------------------------------------------------------------
+
+t.describe("E2E: externally linked vendor ownership", function()
+  local session = require("aosp-nav.session")
+  local ar = require("aosp-nav.android_root")
+
+  local COARSE = "/tmp/aosp-nav-e2e-linked-vendor"
+  local BUILT = COARSE .. "/google/aosp"
+  local VENDOR = COARSE .. "/vendor/bundle"
+  local MODULE = VENDOR .. "/frameworks/base"
+  local SRC = MODULE .. "/java/com/example/service"
+  local FILE = SRC .. "/Service.java"
+  local LINK = BUILT .. "/vendor/bundle"
+  local ALIAS_MODULE = LINK .. "/frameworks/base"
+  local ALIAS_FILE = ALIAS_MODULE .. "/java/com/example/service/Service.java"
+  local DEEP_LINK = BUILT .. "/vendor/bundle/nested/branch"
+  local DEEP_FILE = DEEP_LINK .. "/frameworks/base/java/com/example/service/Service.java"
+
+  local function build_tree_linked()
+    sh("rm -rf " .. COARSE)
+    mkdirs(COARSE .. "/.repo") -- coarse ancestor shared by the built tree
+    mkdirs(BUILT .. "/out/soong/.intermediates")
+    mkdirs(MODULE .. "/.git") -- the module's own git project boundary
+    touch(MODULE .. "/Android.bp")
+    mkdirs(SRC)
+    touch(FILE)
+    mkdirs(BUILT .. "/vendor")
+    sh(string.format("ln -s %q %q", VENDOR, LINK))
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+  end
+
+  local function reset_tree_linked()
+    sh("rm -rf " .. COARSE)
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+  end
+
+  local function reset_opts_linked(android_root)
+    aosp_nav.set_opts({
+      android_root = android_root,
+      aggregate_modules = {}, -- the regression is specifically aggregate-free
+      kotlin = { enabled = false },
+      scope = "auto",
+    })
+    shim.shim.clients = {}
+    clear_e2e_sessions()
+  end
+
+  local function has_source_root(sess, rel)
+    for _, p in ipairs(sess and sess.source_paths and sess.source_paths.rel_paths or {}) do
+      if p == rel then
+        return true
+      end
+    end
+    return false
+  end
+
+  -- The plain-Lua vim shim has no fs_realpath/fs_lstat; teach it about the
+  -- one link under test, exactly as the other alias fixtures in this suite.
+  local function with_link_io(fn, link, target)
+    link, target = link or LINK, target or VENDOR
+    local fs = require("aosp-nav.infra.fs")
+    local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
+    fs.is_symlink = function(p)
+      return p == link or real_is_symlink(p)
+    end
+    fs.realpath = function(p)
+      if p == link then
+        return target
+      end
+      if p:find(link .. "/", 1, true) == 1 then
+        return target .. p:sub(#link + 1)
+      end
+      return real_realpath(p)
+    end
+    local ok, err = pcall(fn)
+    fs.is_symlink, fs.realpath = real_is_symlink, real_realpath
+    if not ok then
+      error(err, 0)
+    end
+  end
+
+  t.it("a lexical alias keeps its checkout, git module_root, session and own java root", function()
+    with_link_io(function()
+      build_tree_linked()
+      reset_opts_linked(nil)
+      shim._cwd = ALIAS_MODULE
+      local ctx = aosp_nav._root_context(ALIAS_FILE)
+      t.raw_eq(ctx.checkout, BUILT, "the linked document resolves to the built checkout")
+      t.raw_eq(ctx.module_root, MODULE, "the jdt.ls root is the nearest .git project, not a lift")
+      t.raw_eq(ctx.aggregates and #ctx.aggregates or 0, 0, "no aggregate is needed")
+
+      shim.set_active_file(ALIAS_FILE, "java")
+      shim.fire_filetype("java")
+      local sess = sess_for(ALIAS_FILE)
+      t.truthy(sess, "the FileType trigger starts a session")
+      t.truthy(
+        sess.phase == "ready" or sess.phase == "source-only",
+        "an aggregate-free built tree settles on a valid phase: " .. tostring(sess.phase)
+      )
+      t.raw_eq(sess.checkout, BUILT)
+      t.raw_eq(sess.folder, MODULE)
+      t.truthy(has_source_root(sess, "java"), "the edited module's own java root is injected")
+      reset_tree_linked()
+    end)
+  end)
+
+  t.it("a canonicalized buffer name reaches the same roots and session", function()
+    with_link_io(function()
+      build_tree_linked()
+      reset_opts_linked(nil)
+      shim._cwd = ALIAS_MODULE
+      -- nvim 0.12 canonicalizes :edit buffer names; the shallow checkout link
+      -- is the only remaining proof of ownership in this shape.
+      local ctx = aosp_nav._root_context(FILE)
+      t.raw_eq(ctx.checkout, BUILT)
+      t.raw_eq(ctx.module_root, MODULE)
+      shim.set_active_file(FILE, "java")
+      shim.fire_filetype("java")
+      local sess = sess_for(FILE)
+      t.truthy(sess, "the canonical name still starts a session")
+      t.truthy(
+        sess.phase == "ready" or sess.phase == "source-only",
+        "the canonical session settles on a valid phase: " .. tostring(sess.phase)
+      )
+      reset_tree_linked()
+    end)
+  end)
+
+  t.it("a deep alias is owned through its buffer path beyond the shallow link scan", function()
+    build_tree_linked()
+    -- Move the link below the shallow scan depth: ownership can only come
+    -- from the path the user opened, not from a depth-limited link probe.
+    sh("rm -f " .. LINK)
+    mkdirs(BUILT .. "/vendor/bundle/nested")
+    sh(string.format("ln -s %q %q", VENDOR, DEEP_LINK))
+    with_link_io(function()
+      reset_opts_linked(nil)
+      shim.shim.reset_stat_cache()
+      ar._reset_memo()
+      aosp_nav._clear_pinned_folders()
+      shim._cwd = DEEP_LINK .. "/frameworks/base"
+      local ctx = aosp_nav._root_context(DEEP_FILE)
+      t.raw_eq(ctx.real, FILE, "the deep alias resolves to the canonical vendor file")
+      t.raw_eq(ctx.checkout, BUILT, "the lexical alias still proves ownership")
+      t.raw_eq(ctx.module_root, MODULE, "the real git project stays the jdt.ls root")
+    end, DEEP_LINK, VENDOR)
+    reset_tree_linked()
+  end)
+
+  t.it("an explicit android_root still rejects an unrelated plain Java project", function()
+    build_tree_linked()
+    reset_opts_linked(BUILT)
+    local outside = COARSE .. "/other/sibling"
+    local plain = outside .. "/com/example/App.java"
+    mkdirs(outside .. "/com/example")
+    touch(plain)
+    shim.shim.reset_stat_cache()
+    shim._cwd = outside
+    local ctx = aosp_nav._root_context(plain)
+    t.raw_eq(ctx.checkout, nil, "the ownership guard is still enforced")
+    t.raw_eq(ctx.module_root, nil, "no jdt.ls workspace is claimed for an external project")
+    shim.set_active_file(plain, "java")
+    shim.fire_filetype("java")
+    t.falsy(sess_for(plain), "no session is started for the unrelated project")
+    reset_opts_linked(nil)
+    reset_tree_linked()
+  end)
+end)
+
 local failures = t.print_summary()
 os.exit(failures == 0 and 0 or 1)

@@ -242,6 +242,50 @@ local function ensure_aggregates(checkout, real, cwd)
   return out
 end
 
+-- Checkout -> canonical targets of its SHALLOW symlinks. A vendor tree can be
+-- linked into a checkout one or two levels down; nvim 0.12 canonicalizes the
+-- buffer name on :edit, so the opened path alone cannot always prove that
+-- relationship. This is only consulted after the cheap ownership checks fail,
+-- never walks deeper than two levels, skips build/VC directories, and is
+-- memoized per checkout: in-tree documents and ordinary external Java
+-- projects never pay for it.
+local linked_targets_by_checkout = {}
+
+---@param checkout string canonical checkout
+---@param io_ table injected filesystem facade
+---@return string[] canonical symlink targets directly below the checkout
+local function linked_targets(checkout, io_)
+  local cached = linked_targets_by_checkout[checkout]
+  if cached ~= nil then
+    return cached
+  end
+  local out = {}
+  local list_dir, is_dir = io_.list_dir, io_.is_dir
+  local is_symlink, realpath = io_.is_symlink, io_.realpath
+  if type(list_dir) == "function" and type(is_symlink) == "function" then
+    local function scan(dir, depth)
+      for _, name in ipairs(list_dir(dir) or {}) do
+        if name ~= ".git" and name ~= ".repo" and name ~= "out" and name ~= "node_modules" then
+          local p = pathutil.join(dir, name)
+          if is_symlink(p) then
+            if type(realpath) == "function" then
+              local ok, target = pcall(realpath, p)
+              if ok and type(target) == "string" and target ~= "" then
+                out[#out + 1] = pathutil.normalize(target)
+              end
+            end
+          elseif depth < 2 and type(is_dir) == "function" and is_dir(p) then
+            scan(p, depth + 1)
+          end
+        end
+      end
+    end
+    scan(checkout, 0)
+  end
+  linked_targets_by_checkout[checkout] = out
+  return out
+end
+
 local function buffer_buftype()
   if vim == nil or vim.api == nil or vim.api.nvim_buf_get_option == nil then
     return ""
@@ -253,10 +297,16 @@ local function buffer_buftype()
   return ""
 end
 
----Resolve both roots for one seed path. An out-of-tree document is only
----owned by a checkout when it lies inside it or inside an aggregate entry
----bound to it. Otherwise the document is a plain external Java project and
----neither root is claimed.
+---Resolve both roots for one seed path. An out-of-tree document is owned by
+---a checkout when either its canonical path or the path the user opened lies
+---inside the checkout, or its canonical path lies inside an aggregate bound
+---to it. The lexical (buffer) path matters for a vendor directory linked
+---into the checkout: realpath points at the external tree, yet the file was
+---opened inside the checkout and is therefore part of its source set. When
+---nvim canonicalizes the buffer name on :edit, the same relationship is
+---proved by a shallow symlink of the checkout whose target contains the
+---document. An unrelated external Java project satisfies neither, so the
+---explicit-android_root guard still rejects it.
 ---@param seed string|nil buffer name / path
 ---@return table { checkout, module_root, aggregates, real, cwd }
 local function root_context(seed)
@@ -279,7 +329,7 @@ local function root_context(seed)
   end
   -- An aggregate document can live outside the checkout's canonical tree.
   -- The checkout is then named by the editor's cwd; ownership is still proven
-  -- by the aggregate entry below, never by the alias alone.
+  -- below by the aggregate entry or the opened path, never by cwd alone.
   if checkout == nil and cwd ~= nil and cwd ~= "" and cwd ~= real then
     local ok_cwd, canonical_cwd = pcall(io_.realpath, cwd)
     if ok_cwd and type(canonical_cwd) == "string" and canonical_cwd ~= "" then
@@ -298,14 +348,27 @@ local function root_context(seed)
   end
   local aggs = checkout ~= nil and ensure_aggregates(checkout, real, cwd) or {}
   local owns = false
-  if checkout ~= nil and real ~= nil then
-    if pathutil.is_within(checkout, real) then
+  if checkout ~= nil then
+    if
+      (real ~= nil and pathutil.is_within(checkout, real))
+      or (type(seed) == "string" and seed ~= "" and pathutil.is_within(checkout, seed))
+    then
       owns = true
     else
       for _, entry in ipairs(aggs) do
-        if pathutil.is_within(entry.abs, real) then
+        if real ~= nil and pathutil.is_within(entry.abs, real) then
           owns = true
           break
+        end
+      end
+      -- No aggregate: the checkout may still own the document through a
+      -- shallow symlink whose canonical target contains it.
+      if not owns and real ~= nil then
+        for _, target in ipairs(linked_targets(checkout, io_)) do
+          if pathutil.is_within(target, real) then
+            owns = true
+            break
+          end
         end
       end
     end
@@ -389,6 +452,7 @@ end
 -- test/diagnostic hook: clear the per-process root facts between cases.
 function M._clear_pinned_folders()
   aggregates_by_checkout = {}
+  linked_targets_by_checkout = {}
   checkout_mod._reset_memo()
   agg_roots._reset_java_root_cache()
   last_aosp_file = nil
@@ -903,6 +967,7 @@ function M.setup(opts)
       local cfg = get_cfg()
       cfg._guard_exclusions = nil
       aggregates_by_checkout = {}
+      linked_targets_by_checkout = {}
       checkout_mod._reset_memo()
       session.rerun_all()
     end,
@@ -965,6 +1030,7 @@ M._workspace_root_for = workspace_root_for
 function M.set_opts(opts)
   C.opts = config_mod.merge(opts)
   aggregates_by_checkout = {}
+  linked_targets_by_checkout = {}
   checkout_mod._reset_memo()
   if vim and vim.api then
     pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "AospNavOptionsChanged" })
