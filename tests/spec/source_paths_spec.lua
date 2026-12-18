@@ -119,6 +119,28 @@ t.describe("java.source_paths: no-index derivation", function()
     t.same_list(r.abs_paths, {})
   end)
 
+  t.it("derives the active java root from a canonical file outside the checkout", function()
+    -- nvim 0.12 canonicalizes an externally linked buffer name: the file is
+    -- outside ROOT but inside the ownership anchor (the client root).
+    local vendor = "/vendor/bundle"
+    local module = vendor .. "/packages/modules/Wifi/service"
+    local src = module .. "/java"
+    local file = src .. "/com/android/server/wifi/Foo.java"
+    local opts = {
+      folder = vendor,
+      file = file,
+      files = { [module .. "/Android.bp"] = true },
+      dirs = { [vendor] = true, [module] = true, [src] = true },
+    }
+    local r = no_index_plan(opts)
+    t.truthy(r.no_index)
+    t.same_list(r.abs_paths, { src })
+    t.same_list(r.rel_paths, { "packages/modules/Wifi/service/java" })
+    -- Without the active file there is no other module signal in the anchor.
+    opts.file = nil
+    t.same_list(no_index_plan(opts).abs_paths, {})
+  end)
+
   t.it("selected modules add their source dirs so a root window can cross modules", function()
     -- A Wifi file with no build index: the active module gives one root, and
     -- the root window's default modules supply the framework sources. Without

@@ -6,7 +6,9 @@
 -- to a common ancestor. The upward `.git` walk carries an explicit boundary
 -- so a stray marker above the checkout cannot claim the document; outside
 -- that boundary only an explicitly configured aggregate module changes the
--- answer.
+-- answer; if the document is owned through a checkout symlink but has no
+-- marker of its own, the link target (the vendor tree root) is the fallback
+-- instead of a silent nil.
 --
 -- Two defaults from the original requirement are honoured here:
 --   1. opened FROM the AOSP checkout top (cwd == checkout) -> the checkout
@@ -75,22 +77,112 @@ function M.boundary(checkout, real)
   return common_ancestor(root, p)
 end
 
----The longest (most specific) aggregate entry `abs` that contains `real`.
+---The longest (most specific) aggregate entry `abs` that contains the
+---document. A module inside an aggregate can be a symlink whose realpath
+---ESCAPES the aggregate; the opened (lexical) path is then the only proof of
+---ownership. Either coordinate is accepted, but only for aggregate entries —
+---the ordinary checkout/`.git` rules stay canonical-path based.
 ---Entries do not have to be pre-sorted; ties keep the caller's order.
 ---@param aggregates table|nil list of { abs = string, checkout = string|nil }
 ---@param real string canonical document path
+---@param seed string|nil lexical buffer path (may be an aggregate alias)
 ---@return string|nil
-local function aggregate_match(aggregates, real)
+local function aggregate_match(aggregates, real, seed, forms)
   local best, best_len = nil, -1
+  local real_norm = pathutil.normalize(real)
+  local seed_norm = type(seed) == "string" and seed ~= "" and pathutil.normalize(seed) or nil
   for _, agg in ipairs(aggregates or {}) do
     local abs = type(agg) == "string" and agg or (type(agg) == "table" and agg.abs or nil)
-    if
-      type(abs) == "string"
+    local matched = type(abs) == "string"
       and abs ~= ""
-      and #abs > best_len
-      and pathutil.is_within(pathutil.normalize(abs), pathutil.normalize(real))
-    then
+      and pathutil.is_within(pathutil.normalize(abs), real_norm)
+    if not matched and seed_norm ~= nil then
+      matched = pathutil.is_within(pathutil.normalize(abs), seed_norm)
+    end
+    if not matched then
+      for _, form in ipairs(forms or {}) do
+        if pathutil.is_within(pathutil.normalize(abs), form) then
+          matched = true
+          break
+        end
+      end
+    end
+    if matched and #abs > best_len then
       best, best_len = pathutil.normalize(abs), #abs
+    end
+  end
+  return best
+end
+
+---Alternative lexical forms of `seed` that lie inside an aggregate. An
+---aggregate's own subdirectory can be a symlink whose realpath escapes it;
+---an ANCESTOR of the opened path still canonically names the aggregate. Map
+---that ancestor onto the aggregate and keep the path tail, so a file opened
+---either through the aggregate itself or through a checkout alias remains
+---expressible inside the aggregate. Pure: all stats go through `io_`.
+---@param seed string|nil opened buffer path
+---@param aggregates table|nil normalized aggregate entries
+---@param io_ table|nil injected { realpath = fn }
+---@return string[] normalized alternative paths (may be empty)
+function M.aggregate_seed_forms(seed, aggregates, io_)
+  if type(seed) ~= "string" or seed == "" or aggregates == nil then
+    return {}
+  end
+  local canon = io_ and io_.realpath or nil
+  if type(canon) ~= "function" then
+    return {}
+  end
+  local seed_norm = pathutil.normalize(seed)
+  local seen, out = {}, {}
+  local dir = seed_norm
+  while dir ~= "/" and dir ~= "." do
+    local ok, canonical = pcall(canon, dir)
+    if ok and type(canonical) == "string" and canonical ~= "" then
+      canonical = pathutil.normalize(canonical)
+      for _, agg in ipairs(aggregates) do
+        local abs = type(agg) == "string" and agg or (type(agg) == "table" and agg.abs or nil)
+        if
+          type(abs) == "string"
+          and abs ~= ""
+          and pathutil.is_within(pathutil.normalize(abs), canonical)
+        then
+          local form = pathutil.normalize(canonical .. seed_norm:sub(#dir + 1))
+          if not seen[form] then
+            seen[form] = true
+            out[#out + 1] = form
+          end
+        end
+      end
+    end
+    local up = pathutil.parent(dir)
+    if up == nil or up == dir then
+      break
+    end
+    dir = up
+  end
+  return out
+end
+
+---The most specific checkout-owned link target containing `real`. Anchors are
+---the canonical targets of shallow symlinks below the checkout: for an
+---externally linked tree with no `.git` marker they give a stable module root
+---without lifting the workspace to a shared ancestor. An anchor that also
+---contains the checkout would be exactly such a lift, so it is rejected.
+---@param anchors table|nil list of canonical directories owned by the checkout
+---@param real string canonical document path
+---@param checkout string|nil canonical checkout (when known)
+---@return string|nil
+local function anchor_match(anchors, real, checkout)
+  local best, best_len = nil, -1
+  for _, raw in ipairs(anchors or {}) do
+    local abs = type(raw) == "string" and raw ~= "" and pathutil.normalize(raw) or nil
+    if
+      abs ~= nil
+      and #abs > best_len
+      and pathutil.is_within(abs, real)
+      and not (checkout ~= nil and pathutil.is_within(abs, checkout))
+    then
+      best, best_len = abs, #abs
     end
   end
   return best
@@ -120,6 +212,8 @@ end
 ---   cfg        = table,   -- merged config (cfg.scope, ...)
 ---   checkout   = string,  -- canonical AOSP checkout anchor (or nil)
 ---   aggregates = table,   -- normalized aggregate_modules entries
+---   seed       = string,  -- lexical buffer path (escaping-link evidence)
+---   anchors    = table,   -- canonical targets of checkout-owned symlinks
 ---   io         = { realpath, is_dir, is_file },
 ---   buftype    = string,  -- optional; a non-empty buftype is not a file
 ---   cwd        = string,  -- optional; root-window signal (see file header)
@@ -154,8 +248,21 @@ function M.module_root_for(path, ctx)
     end
   end
 
-  -- 1. An explicit aggregate directory wins, most specific first.
-  local agg = aggregate_match(ctx.aggregates, real)
+  -- 1. An explicit aggregate directory wins, most specific first. The
+  --    lexical path is accepted too: a module linked out of the aggregate
+  --    has a realpath outside it even though the user opened it inside.
+  local seed = type(ctx.seed) == "string" and ctx.seed ~= "" and ctx.seed or path
+  local agg = aggregate_match(ctx.aggregates, real, seed)
+  if agg == nil then
+    -- Only pay for ancestor canonicalization when the cheap coordinates did
+    -- not claim the document. `aggregate_forms` maps a canonicalized file
+    -- back through an escaping link (the buffer-name case).
+    local forms = M.aggregate_seed_forms(seed, ctx.aggregates, io_)
+    for _, form in ipairs(ctx.aggregate_forms or {}) do
+      forms[#forms + 1] = form
+    end
+    agg = aggregate_match(ctx.aggregates, real, seed, forms)
+  end
   if agg ~= nil then
     return agg
   end
@@ -199,6 +306,15 @@ function M.module_root_for(path, ctx)
   -- 5. No marker inside the checkout: the checkout itself is the root.
   if in_checkout then
     return checkout
+  end
+
+  -- 6. Out of tree, no marker and no aggregate: fall back to the most
+  --    specific ownership anchor rather than degrading to nil (which made
+  --    root_dir reuse an unrelated client root). A `.git` project or an
+  --    aggregate always wins because those steps run first.
+  local anchor = anchor_match(ctx.anchors, real, checkout)
+  if anchor ~= nil then
+    return anchor
   end
   return nil
 end

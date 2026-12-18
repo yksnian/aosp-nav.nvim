@@ -154,10 +154,10 @@ end
 ---`function(path) -> canonical absolute path|nil` (nil = does not exist) or a
 ---table `{ canon = fn, is_dir = fn, warn = fn, seeds = {...} }`. Relative
 ---entries are resolved against `cfg.android_root` (or the auto-detected root
----carried in `cfg._auto_root`). When `android_root` itself is a relative
----FRAGMENT (e.g. "google/aosp"), no absolute base exists: `seeds` (document,
----cwd, coarse root) let `pathutil.match_fragment` name the directory instead,
----so neither the anchor nor the aggregate entries need a machine-specific
+---carried in `cfg._auto_root`). Whenever no ABSOLUTE `android_root` pins that
+---base — including aggregate-only configs — `seeds` (document, cwd, checkout,
+---coarse root) let `pathutil.match_fragment` name the directory instead, so
+---neither the anchor nor the aggregate entries need a machine-specific
 ---absolute path. An entry whose `checkout` cannot be resolved is dropped.
 ---
 ---Duplicates are collapsed by their canonical directory. The result is sorted
@@ -199,12 +199,18 @@ function M.normalize_aggregate_modules(cfg, canon)
     base = pathutil.normalize(cfg._auto_root)
   end
 
-  ---Resolve one configured path to a canonical absolute directory.
+  ---Resolve one configured path to a canonical absolute directory. A
+  ---relative entry is a path FRAGMENT: seeds (document / cwd / checkout /
+  ---coarse root) are consulted first whenever no absolute anchor pins the
+  ---base. Previously only a fragment-style `android_root` did that, so an
+  ---aggregate-only config resolved "/vendor/bundle" and got dropped. An
+  ---absolute `android_root` keeps its original base-joining precedence.
   local function canonical(p)
     local abs = nil
-    if fragment_base and not pathutil.is_absolute(p) then
+    if not pathutil.is_absolute(p) and (explicit == nil or fragment_base) then
       abs = pathutil.match_fragment(p, seeds, { is_dir = is_dir })
-    else
+    end
+    if abs == nil then
       abs = pathutil.resolve(base, p)
     end
     if abs == nil then

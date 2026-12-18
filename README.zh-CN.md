@@ -93,6 +93,7 @@ require("aosp-nav").setup({
 
 - jdt.ls `root_dir` 有两条默认规则：**从 AOSP checkout 顶层打开文件时，以该 checkout 为根**（root window）；**从其它目录或历史记录打开时，取文件 canonical（realpath）路径上最近的 `.git` 工程目录**。永不 lift 到共同祖先，因此同级独立 checkout（如 `other/sibling`）不会借用别人的 classpath。若想让 `vendor/bundle` 这类聚合目录（`frameworks/base`、`build/core`、`drony` 等各是独立 `.git` 仓）整体当一个模块，就把它写进 `aggregate_modules`；插件会用限深遍历找出其中真正的 `java/` 与 `kotlin/` 源码根。
 - **平行 checkout**：一个粗粒度 `.repo` 祖先下若有多个独立构建树，自动探测无法判定构建产物属于哪一棵。把 `android_root` 写成片段 `"google/aosp"`（或绝对路径）即可点名，无需机器相关前缀，也不会产生歧义告警；否则按确定性规则选一个并告警一次。
+- **平行 checkout + 多层外链 vendor 目录（推荐）**：用 `android_root = "google/aosp"` 点名 checkout，并把整个外链目录写进 `aggregate_modules = { "vendor/bundle" }`。当 vendor 包被多层软链接进 checkout、其中的 `packages/modules/Wifi` 等模块自身没有 `.git` 时，把整个包聚合成一个模块最稳定：包内各仓共用一个 jdt.ls workspace，真实 `java/` 源码根全部注入，包内互跳落到可编辑源码，包外跳依赖走 jar。不配聚合时，无 `.git` 的文件会以软链目标目录作为 module root，只注入自身模块的源码根。
 - `scope` 是 jdt.ls 根解析的兼容键：`"auto"` 保持上面两条默认，`"tree"` 则不管 cwd、对 checkout 内文件一律固定到 checkout 顶。cwd 在 checkout 顶时也不会认领 canonical URI 落在 checkout 外的文档 —— jdt.ls 只索引 workspace folder 覆盖的文件。
 - `scope = "auto"`（默认）：按 cwd / 当前文件推导窗口范围并在首次使用时锁定 —— 长期在单个模块内工作时更轻。
 - `scope = "tree"`：窗口范围始终为整棵 checkout —— 经常跨模块跳转或从历史记录打开文件时更稳定。
