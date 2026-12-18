@@ -295,22 +295,46 @@ function M.collect(D)
       end
     end
   end
+  -- One jdt.ls client per module_root is normal; each has its OWN root_dir.
+  -- Quoting only jclients[1] used to make every window show the same root.
+  local jroots = {}
+  for _, client in ipairs(jclients) do
+    local dir = client.config and client.config.root_dir
+    if type(dir) == "string" and dir ~= "" then
+      jroots[#jroots + 1] = dir
+    end
+  end
   if #jclients > 0 then
-    local root_note = jc and jc.config and jc.config.root_dir and ("; root " .. jc.config.root_dir)
-      or ""
+    local root_note = jroots[1] and ("; root " .. jroots[1]) or ""
     local head = string.format("%d client(s)", #jclients)
     local vm = #vmargs > 0 and table.concat(vmargs, " ") or "default"
     local vm_line = "vmargs: " .. vm
-    local full = head .. root_note .. "\n" .. vm_line
+    local full_root = root_note
+    local short_roots = ""
+    if #jroots > 1 then
+      -- Multi-client windows get one line per root, in client order, so the
+      -- panel can no longer mistake the first root for all of them.
+      local lines, full_lines = {}, {}
+      for i, dir in ipairs(jroots) do
+        local line = string.format("root[%d] %s", i, dir)
+        lines[#lines + 1] = 3 + utf8_len(line) > 74 and clamp(line, 74 - 3) or line
+        full_lines[#full_lines + 1] = line
+      end
+      short_roots = "\n" .. table.concat(lines, "\n")
+      full_root = "\n" .. table.concat(full_lines, "\n")
+    end
+    local full = head .. full_root .. "\n" .. vm_line
+    local detail = head .. short_roots .. "\n" .. vm_line
     -- The panel's reference width is 74 columns and continuation lines are
-    -- indented 3. Truncate only when the flags actually overflow one line;
-    -- <Tab> reveals the full argv and client root.
+    -- indented 3. Truncate only when a line actually overflows; <Tab>
+    -- reveals the full argv and every client root.
     if 3 + utf8_len(vm_line) > 74 then
       -- `…` is one display column but three bytes; clamp() counts code
       -- points, so a non-ASCII path in a flag cannot be cut mid-character.
-      vm_line = clamp(vm_line, 74 - 3)
+      local short_vm = clamp(vm_line, 74 - 3)
+      detail = (head .. short_roots) .. "\n" .. short_vm
     end
-    row(true, "jdtls", head .. "\n" .. vm_line, nil, "Java", full)
+    row(true, "jdtls", detail, nil, "Java", full)
   else
     row(nil, "jdtls", "not attached (open a Java file)", nil, "Java")
   end
