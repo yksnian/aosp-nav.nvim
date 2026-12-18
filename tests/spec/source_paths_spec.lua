@@ -4,9 +4,19 @@
 
 local t = require("t")
 local sp = require("aosp-nav.java.source_paths")
+local mi = require("aosp-nav.jar.module_index")
 
 local ROOT = "/aosp"
 local FOLDER = "/aosp/frameworks/base/core/java"
+
+local function contains(list, value)
+  for _, v in ipairs(list or {}) do
+    if v == value then
+      return true
+    end
+  end
+  return false
+end
 
 local function plan(entries, folder)
   local cfg = { source_roots = entries }
@@ -153,5 +163,177 @@ t.describe("java.source_paths: no-index derivation", function()
       files = { ["/aosp/Android.bp"] = true },
     })
     t.same_list(r.abs_paths, {})
+  end)
+end)
+
+-- Regression: the build index can record a module under its real path while
+-- the jdt.ls client root keeps the symlink alias (or the other way round).
+-- The edited module's OWN source root must still be injected; dependency
+-- roots stay on the jar side.
+t.describe("java.source_paths: active module root with alias coordinates", function()
+  local WINDOW = "/aosp/packages/modules/X"
+  local REAL_WINDOW = "/aosp/vendor/bundle/packages/modules/X"
+  local OWN_ROOT = REAL_WINDOW .. "/service/java"
+  local FILE = OWN_ROOT .. "/com/example/server/Foo.java"
+  local FRAMEWORK_ROOT = "/aosp/frameworks/base/core/java"
+
+  local function fixture()
+    local parsed = {
+      ["x-framework"] = {
+        path = { "packages/modules/X/framework" },
+        srcs = { "packages/modules/X/framework/java/com/example/X.java" },
+        static_libs = { "framework-util" },
+      },
+      ["x-service"] = {
+        path = { "vendor/bundle/packages/modules/X/service" },
+        srcs = { "vendor/bundle/packages/modules/X/service/java/com/example/server/Foo.java" },
+      },
+      ["x-service-wrapper"] = {
+        path = { "packages/modules/X/service" },
+        srcs = {},
+        static_libs = { "x-service" },
+      },
+      ["framework-util"] = {
+        path = { "frameworks/base" },
+        srcs = { "frameworks/base/core/java/android/content/Context.java" },
+      },
+    }
+    local dirs = {}
+    for _, p in ipairs({
+      "/aosp/packages/modules/X/framework/java",
+      OWN_ROOT,
+      FRAMEWORK_ROOT,
+    }) do
+      dirs[p] = true
+    end
+    local io_ = {
+      is_dir = function(p)
+        return dirs[p] == true
+      end,
+      realpath = function(p)
+        if p == WINDOW then
+          return REAL_WINDOW
+        end
+        if p:find(WINDOW .. "/", 1, true) == 1 then
+          return REAL_WINDOW .. p:sub(#WINDOW + 1)
+        end
+        return p
+      end,
+    }
+    local index = mi.build_index(parsed)
+    return io_, function()
+      return index
+    end
+  end
+
+  t.it("injects the edited module's java root even when index paths are aliased", function()
+    local io_, load_index = fixture()
+    local r =
+      sp.collect_desired({ source_roots = {} }, ROOT, WINDOW, nil, io_, load_index, nil, FILE)
+    t.truthy(r.rel_paths[1] ~= nil)
+    t.truthy(contains(r.rel_paths, "service/java"))
+    t.truthy(contains(r.rel_paths, "framework/java"))
+    t.falsy(contains(r.rel_paths, "frameworks/base/core/java"))
+    t.raw_eq(r.skipped_outside, 1, "the framework dependency root stays outside the client root")
+  end)
+
+  t.it("injects the same root when the buffer name keeps the alias path", function()
+    local io_, load_index = fixture()
+    local r = sp.collect_desired(
+      { source_roots = {} },
+      ROOT,
+      WINDOW,
+      nil,
+      io_,
+      load_index,
+      nil,
+      WINDOW .. "/service/java/com/example/server/Foo.java"
+    )
+    t.truthy(contains(r.rel_paths, "service/java"))
+    t.raw_eq(r.skipped_outside, 1)
+  end)
+
+  t.it(
+    "keeps the own root when every selected module is a dependency outside the window",
+    function()
+      local io_, load_index = fixture()
+      -- Simulates an auto selection that produced no usable root in the window:
+      -- only a dependency module is selected, but the edited file's own root
+      -- must still reach the fragment.
+      local r = sp.collect_desired(
+        { source_roots = {} },
+        ROOT,
+        WINDOW,
+        { "frameworks/base" },
+        io_,
+        load_index,
+        nil,
+        FILE
+      )
+      t.same_list(r.rel_paths, { "service/java" })
+      t.raw_eq(r.skipped_outside, 1)
+    end
+  )
+
+  t.it("derives the module root from Android.bp when the index has no own java srcs", function()
+    local io_ = {
+      is_dir = function(p)
+        return p == OWN_ROOT
+      end,
+      is_file = function(p)
+        return p == REAL_WINDOW .. "/service/Android.bp"
+      end,
+      realpath = function(p)
+        if p == WINDOW then
+          return REAL_WINDOW
+        end
+        if p:find(WINDOW .. "/", 1, true) == 1 then
+          return REAL_WINDOW .. p:sub(#WINDOW + 1)
+        end
+        return p
+      end,
+    }
+    local index = mi.build_index({
+      ["x-generated"] = {
+        path = { "vendor/bundle/packages/modules/X/service" },
+        srcs = { "out/soong/generated/Foo.java" },
+      },
+    })
+    local r = sp.collect_desired({ source_roots = {} }, ROOT, WINDOW, {}, io_, function()
+      return index
+    end, nil, FILE)
+    t.same_list(r.rel_paths, { "service/java" })
+  end)
+
+  t.it("does not inject a dependency root just because it canonicalizes inside", function()
+    local io_, load_index = fixture()
+    local outside = "/outside/tree/core/java"
+    io_.realpath = function(p)
+      if p == outside then
+        return OWN_ROOT
+      end
+      if p == WINDOW then
+        return REAL_WINDOW
+      end
+      if p:find(WINDOW .. "/", 1, true) == 1 then
+        return REAL_WINDOW .. p:sub(#WINDOW + 1)
+      end
+      return p
+    end
+    local r = sp.collect_desired(
+      { source_roots = { outside } },
+      ROOT,
+      WINDOW,
+      nil,
+      io_,
+      load_index,
+      nil,
+      FILE
+    )
+    -- It IS a canonical alias of the window, so it is injectable (that is the
+    -- point of canonical_rel); it resolves to the same relative root and is
+    -- deduped against the active module root.
+    t.truthy(contains(r.rel_paths, "service/java"))
+    t.raw_eq(#r.rel_paths, 2)
   end)
 end)
