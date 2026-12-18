@@ -112,6 +112,71 @@ local function derive_no_index_roots(root, file, folder, modules, io_)
   return out
 end
 
+---The edited file's own package root, walked from the file up to the jdt.ls
+---client root. The soong index names roots relative to the AOSP checkout; a
+---module reached through a symlink that escapes the checkout has a different
+---client root, so those index roots resolve in the OTHER tree and are skipped
+---as outside. The file's nearest java/src/kotlin directory is still a real
+---source root INSIDE the client root. Walking stops at `folder`, so an
+---external file can never contribute a root outside its own window.
+---@param file string|nil absolute path of the edited file
+---@param folder string|nil jdt.ls client root / module root
+---@param io_ table injected io (is_dir / is_file)
+---@return string|nil absolute source root inside `folder`
+local function edited_file_source_root(file, folder, io_)
+  if type(file) ~= "string" or file == "" or type(folder) ~= "string" or folder == "" then
+    return nil
+  end
+  local function canonical(p)
+    if type(io_.realpath) ~= "function" then
+      return nil
+    end
+    local ok, real = pcall(io_.realpath, p)
+    if ok and type(real) == "string" and real ~= "" then
+      return pathutil.normalize(real)
+    end
+    return nil
+  end
+  local file_forms = { pathutil.normalize(file) }
+  local folder_forms = { pathutil.normalize(folder) }
+  local real_file, real_folder = canonical(file), canonical(folder)
+  if real_file ~= nil and real_file ~= file_forms[1] then
+    file_forms[#file_forms + 1] = real_file
+  end
+  if real_folder ~= nil and real_folder ~= folder_forms[1] then
+    folder_forms[#folder_forms + 1] = real_folder
+  end
+  -- The buffer may keep the symlink alias while jdt.ls uses the escaped
+  -- real path (or the other way round); try both coordinate systems. The
+  -- canonical client root is the SAME directory, not a widened window.
+  for _, base in ipairs(folder_forms) do
+    for _, seed in ipairs(file_forms) do
+      local dir = seed
+      if type(io_.is_file) == "function" and io_.is_file(dir) then
+        dir = pathutil.parent(dir)
+      end
+      while dir ~= "/" and dir ~= "." and pathutil.is_within(base, dir) do
+        local name = pathutil.basename(dir)
+        if
+          (name == "java" or name == "src" or name == "kotlin")
+          and (type(io_.is_dir) ~= "function" or io_.is_dir(dir))
+        then
+          return dir
+        end
+        if dir == base then
+          break
+        end
+        local up = pathutil.parent(dir)
+        if up == nil or up == dir then
+          break
+        end
+        dir = up
+      end
+    end
+  end
+  return nil
+end
+
 local function contains(list, value)
   for _, v in ipairs(list or {}) do
     if v == value then
@@ -235,6 +300,15 @@ function M.collect_desired(cfg, root, folder, explicit_modules, io_, load_index,
       if derived ~= nil then
         active[1] = derived
       end
+    end
+    -- An escaping module link makes the checkout-relative index roots land
+    -- in a different tree: they exist, but canonical_rel() rightfully skips
+    -- them as outside the client root. Keep them for the normal case, and
+    -- ALWAYS offer the edited file's own java root inside the client window
+    -- so a same-module gd still reaches source instead of an empty package.
+    local own = edited_file_source_root(current_file, folder, io_)
+    if own ~= nil and not contains(active, own) then
+      active[#active + 1] = own
     end
     for _, p in ipairs(active) do
       entries[#entries + 1] = p

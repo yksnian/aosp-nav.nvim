@@ -359,3 +359,81 @@ t.describe("java.source_paths: active module root with alias coordinates", funct
     t.raw_eq(#r.rel_paths, 2)
   end)
 end)
+
+-- No aggregate_modules: the default nearest-.git module root can be a symlink
+-- that escapes the checkout. The soong index still names that module's roots
+-- relative to the checkout, so they exist but resolve in the OTHER tree and
+-- are skipped as outside the client root. The edited file must still get a
+-- source root inside its own window, or jdt.ls reports an empty package.
+t.describe("java.source_paths: escaping module without aggregation", function()
+  local WINDOW = "/external/window/frameworks/base"
+  local OWN_ROOT = WINDOW .. "/core/java"
+  local FILE = OWN_ROOT .. "/android/app/FakeActivity.java"
+  local INDEX_ROOT = "/aosp/frameworks/base/core/java"
+
+  local function fixture()
+    local dirs = {
+      [INDEX_ROOT] = true,
+      [WINDOW] = true,
+      [WINDOW .. "/core"] = true,
+      [OWN_ROOT] = true,
+    }
+    local io_ = {
+      is_dir = function(p)
+        return dirs[p] == true
+      end,
+      is_file = function(p)
+        return p == FILE
+      end,
+      realpath = function(p)
+        return p
+      end,
+    }
+    local index = mi.build_index({
+      ["fw-core"] = {
+        path = { "frameworks/base" },
+        srcs = { "frameworks/base/core/java/android/app/FakeActivity.java" },
+      },
+    })
+    return io_, function()
+      return index
+    end
+  end
+
+  t.it("injects the edited file's own java root from the escaped module", function()
+    local io_, load_index = fixture()
+    local r =
+      sp.collect_desired({ source_roots = {} }, ROOT, WINDOW, nil, io_, load_index, nil, FILE)
+    t.truthy(contains(r.rel_paths, "core/java"))
+    t.truthy(contains(r.abs_paths, INDEX_ROOT), "checkout-side index roots are still reported")
+    t.truthy(contains(r.abs_paths, OWN_ROOT))
+    t.raw_eq(r.skipped_outside, 1, "the checkout-side copy stays outside this client root")
+  end)
+
+  t.it("injects the same root when the buffer keeps the checkout alias", function()
+    local io_, load_index = fixture()
+    local alias_window = "/aosp/linked/frameworks/base"
+    local alias_file = alias_window .. "/core/java/android/app/FakeActivity.java"
+    io_.realpath = function(p)
+      if p == alias_window then
+        return WINDOW
+      end
+      if p:find(alias_window .. "/", 1, true) == 1 then
+        return WINDOW .. p:sub(#alias_window + 1)
+      end
+      return p
+    end
+    local r =
+      sp.collect_desired({ source_roots = {} }, ROOT, WINDOW, nil, io_, load_index, nil, alias_file)
+    t.same_list(r.rel_paths, { "core/java" })
+    t.truthy(contains(r.abs_paths, OWN_ROOT))
+  end)
+
+  t.it("never contributes a root above the module window", function()
+    local io_, load_index = fixture()
+    local escaped = "/external/window/Elsewhere.java"
+    local r =
+      sp.collect_desired({ source_roots = {} }, ROOT, WINDOW, nil, io_, load_index, nil, escaped)
+    t.raw_eq(#r.rel_paths, 0)
+  end)
+end)
