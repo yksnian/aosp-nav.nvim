@@ -16,6 +16,7 @@ local pathutil = require("aosp-nav.util.path")
 local mi = require("aosp-nav.jar.module_index")
 local srp = require("aosp-nav.java.source_roots_plan")
 local agg_roots = require("aosp-nav.java.aggregate_roots")
+local config_mod = require("aosp-nav.config")
 
 local M = {}
 
@@ -186,6 +187,49 @@ local function contains(list, value)
   return false
 end
 
+---Whether this client root is an aggregate module directory. Aggregate
+---windows already receive every java/kotlin root below the aggregate from
+---session.client_source_paths (java_roots_under). Injecting the edited file's
+---own root here as well merely duplicates one of those roots and pushes it to
+---the FRONT of the settings list, changing jdt.ls source precedence and the
+---panel's injected count. Use the same normalization as the runtime path so
+---relative fragments, symlink aliases and foreign checkouts behave alike.
+---@param cfg table resolved plugin config
+---@param root string AOSP checkout
+---@param folder string jdt.ls client root
+---@param current_file string|nil active file (config fragment seed)
+---@param io_ table injected io
+---@return boolean
+local function folder_is_aggregate(cfg, root, folder, current_file, io_)
+  local entries = type(cfg) == "table" and cfg.aggregate_modules or nil
+  if type(entries) ~= "table" or #entries == 0 then
+    return false
+  end
+  local ok, normalized = pcall(config_mod.normalize_aggregate_modules, cfg, {
+    canon = io_.realpath,
+    is_dir = io_.is_dir,
+    warn = function() end, -- setup already warned about invalid entries
+    seeds = { current_file, folder, root },
+  })
+  if not ok or type(normalized) ~= "table" then
+    return false
+  end
+  local target = pathutil.normalize(folder)
+  for _, entry in ipairs(normalized) do
+    if
+      pathutil.normalize(entry.abs or "") == target
+      and (
+        entry.checkout == nil
+        or root == nil
+        or pathutil.normalize(entry.checkout) == pathutil.normalize(root)
+      )
+    then
+      return true
+    end
+  end
+  return false
+end
+
 ---Collect the desired source roots for one workspace folder.
 ---cfg: the resolved plugin config
 ---root: AOSP root; folder: workspace folder (absolute)
@@ -303,12 +347,16 @@ function M.collect_desired(cfg, root, folder, explicit_modules, io_, load_index,
     end
     -- An escaping module link makes the checkout-relative index roots land
     -- in a different tree: they exist, but canonical_rel() rightfully skips
-    -- them as outside the client root. Keep them for the normal case, and
-    -- ALWAYS offer the edited file's own java root inside the client window
-    -- so a same-module gd still reaches source instead of an empty package.
-    local own = edited_file_source_root(current_file, folder, io_)
-    if own ~= nil and not contains(active, own) then
-      active[#active + 1] = own
+    -- them as outside the client root. Offer the edited file's own java root
+    -- inside the client window so a same-module gd still reaches source.
+    -- Aggregate windows are the exception: their roots are supplied below
+    -- the aggregate by java_roots_under, and an extra own root would reorder
+    -- that set and inflate the injected count without adding a real root.
+    if not folder_is_aggregate(cfg, root, folder, current_file, io_) then
+      local own = edited_file_source_root(current_file, folder, io_)
+      if own ~= nil and not contains(active, own) then
+        active[#active + 1] = own
+      end
     end
     for _, p in ipairs(active) do
       entries[#entries + 1] = p

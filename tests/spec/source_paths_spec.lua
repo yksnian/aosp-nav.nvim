@@ -437,3 +437,81 @@ t.describe("java.source_paths: escaping module without aggregation", function()
     t.raw_eq(#r.rel_paths, 0)
   end)
 end)
+
+-- Aggregate windows get EVERY java/kotlin root below the configured directory
+-- from java_roots_under (session.client_source_paths). The unconditional own
+-- root injection must not also fire there: it duplicates one of those roots,
+-- moves it to the front of the settings list and changes the injected count.
+t.describe("java.source_paths: aggregate window leaves own roots to java_roots_under", function()
+  local CHECKOUT = "/aosp"
+  local AGG_ALIAS = CHECKOUT .. "/vendor/bundle" -- checkout-relative symlink
+  local AGG = "/external/aggregate" -- canonical client root (escapes checkout)
+  local OWN = AGG .. "/frameworks/base/java"
+  local FILE_ALIAS = AGG_ALIAS .. "/frameworks/base/java/android/app/FakeActivity.java"
+  local FILE = OWN .. "/android/app/FakeActivity.java"
+  local INDEX_ROOT = CHECKOUT .. "/frameworks/base/core/java"
+
+  local function fixture()
+    local dirs = {
+      [CHECKOUT] = true,
+      [AGG_ALIAS] = true,
+      [AGG] = true,
+      [AGG .. "/frameworks"] = true,
+      [AGG .. "/frameworks/base"] = true,
+      [OWN] = true,
+      [INDEX_ROOT] = true,
+    }
+    local io_ = {
+      is_dir = function(p)
+        return dirs[p] == true
+      end,
+      is_file = function(p)
+        return p == FILE or p == FILE_ALIAS
+      end,
+      realpath = function(p)
+        if p == AGG_ALIAS then
+          return AGG
+        end
+        if p:find(AGG_ALIAS .. "/", 1, true) == 1 then
+          return AGG .. p:sub(#AGG_ALIAS + 1)
+        end
+        return p
+      end,
+    }
+    local index = mi.build_index({
+      ["fw-core"] = {
+        path = { "frameworks/base" },
+        srcs = { "frameworks/base/core/java/android/app/FakeActivity.java" },
+      },
+    })
+    return io_, function()
+      return index
+    end
+  end
+
+  local function aggregate_cfg()
+    return {
+      source_roots = {},
+      android_root = "google/aosp",
+      aggregate_modules = { "vendor/bundle" },
+    }
+  end
+
+  t.it("does not inject the edited file's own java root into an aggregate window", function()
+    local io_, load_index = fixture()
+    local r =
+      sp.collect_desired(aggregate_cfg(), CHECKOUT, AGG, nil, io_, load_index, nil, FILE_ALIAS)
+    t.raw_eq(#r.rel_paths, 0, "the aggregate's java roots are injected by java_roots_under")
+    t.truthy(contains(r.abs_paths, INDEX_ROOT), "checkout-side index roots are still reported")
+    t.falsy(contains(r.abs_paths, OWN), "no duplicate own root in the live-sync set")
+    t.raw_eq(r.skipped_outside, 1, "the checkout-side copy stays outside the aggregate window")
+  end)
+
+  t.it("still injects the own root when the same window has no aggregate config", function()
+    local io_, load_index = fixture()
+    local cfg = { source_roots = {} }
+    local r = sp.collect_desired(cfg, CHECKOUT, AGG, nil, io_, load_index, nil, FILE_ALIAS)
+    t.same_list(r.rel_paths, { "frameworks/base/java" })
+    t.truthy(contains(r.abs_paths, OWN))
+  end)
+end)
