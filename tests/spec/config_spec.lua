@@ -152,6 +152,28 @@ t.describe("config.aggregate_modules", function()
     t.raw_eq(norm[2].checkout, nil)
   end)
 
+  t.it("resolves an aggregate-only relative fragment with no android_root", function()
+    local cfg = config.merge({ aggregate_modules = { "vendor/bundle" } })
+    local known = { ["/t/android17/vendor/bundle"] = true }
+    local norm = config.normalize_aggregate_modules(cfg, {
+      -- The seed is the checkout alias; realpath names the external bundle.
+      canon = function(p)
+        if p == "/t/android17/google/aosp/vendor/bundle" then
+          return "/t/android17/vendor/bundle"
+        end
+        return p
+      end,
+      is_dir = function(p)
+        return known[p] == true
+      end,
+      -- The document was opened through a checkout link; cwd/checkout/seeds
+      -- still name the external bundle without an absolute android_root.
+      seeds = { "/t/android17/google/aosp/vendor/bundle/java/A.java", "/t/android17/google/aosp" },
+    })
+    t.raw_eq(#norm, 1, "the aggregate fragment survives without any android_root")
+    t.raw_eq(norm[1].abs, "/t/android17/vendor/bundle")
+  end)
+
   t.it(
     "a fragment anchor without seeds drops entries instead of inventing relative paths",
     function()

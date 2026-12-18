@@ -4757,6 +4757,10 @@ t.describe("E2E: externally linked vendor ownership", function()
   local DEEP_LINK = BUILT .. "/vendor/bundle/nested/branch"
   local DEEP_FILE = DEEP_LINK .. "/frameworks/base/java/com/example/service/Service.java"
 
+  local WIFI = VENDOR .. "/packages/modules/Wifi"
+  local WIFI_MODULE = WIFI .. "/service"
+  local WIFI_FILE = WIFI_MODULE .. "/java/com/android/server/wifi/Foo.java"
+
   local function build_tree_linked()
     sh("rm -rf " .. COARSE)
     mkdirs(COARSE .. "/.repo") -- coarse ancestor shared by the built tree
@@ -4767,6 +4771,17 @@ t.describe("E2E: externally linked vendor ownership", function()
     touch(FILE)
     mkdirs(BUILT .. "/vendor")
     sh(string.format("ln -s %q %q", VENDOR, LINK))
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+  end
+
+  -- Same linked tree, but the deep module has NO .git of its own.
+  local function build_tree_no_git_module()
+    build_tree_linked()
+    mkdirs(WIFI_MODULE .. "/java/com/android/server/wifi")
+    touch(WIFI_MODULE .. "/Android.bp")
+    touch(WIFI_FILE)
     shim.shim.reset_stat_cache()
     ar._reset_memo()
     aosp_nav._clear_pinned_folders()
@@ -4892,6 +4907,208 @@ t.describe("E2E: externally linked vendor ownership", function()
     reset_tree_linked()
   end)
 
+  t.it("a canonical deep file without .git gets an anchor root and its own java root", function()
+    with_link_io(function()
+      build_tree_no_git_module()
+      reset_opts_linked(nil)
+      shim._cwd = LINK .. "/packages/modules/Wifi/service"
+      local ctx = aosp_nav._root_context(WIFI_FILE)
+      t.raw_eq(ctx.checkout, BUILT)
+      t.raw_eq(ctx.module_root, VENDOR, "the linked vendor root is the module root")
+      shim.set_active_file(WIFI_FILE, "java")
+      t.raw_eq(aosp_nav._current_file(BUILT), WIFI_FILE, "the owned external file is claimed")
+      shim.fire_filetype("java")
+      local sess = sess_for(WIFI_FILE)
+      t.truthy(sess, "the FileType trigger starts a session")
+      t.raw_eq(sess.folder, VENDOR, "session scope matches the jdt.ls root")
+      t.truthy(
+        has_source_root(sess, "packages/modules/Wifi/service/java"),
+        "the edited module's own java root is injected"
+      )
+      reset_tree_linked()
+    end)
+  end)
+
+  t.it("a canonical .git module keeps its root and injects its nested own java root", function()
+    with_link_io(function()
+      build_tree_linked()
+      reset_opts_linked(nil)
+      local nested = MODULE .. "/services"
+      local nested_src = nested .. "/java/com/example/service"
+      local nested_file = nested_src .. "/OtherService.java"
+      mkdirs(nested_src)
+      touch(nested .. "/Android.bp")
+      touch(nested_file)
+      shim.shim.reset_stat_cache()
+      shim._cwd = ALIAS_MODULE
+      local ctx = aosp_nav._root_context(nested_file)
+      t.raw_eq(ctx.checkout, BUILT)
+      t.raw_eq(ctx.module_root, MODULE, "the nearest .git project stays the module root")
+      shim.set_active_file(nested_file, "java")
+      t.raw_eq(aosp_nav._current_file(BUILT), nested_file, "the external file is claimed")
+      shim.fire_filetype("java")
+      local sess = sess_for(nested_file)
+      t.truthy(sess, "the FileType trigger starts a session")
+      t.raw_eq(sess.folder, MODULE)
+      t.truthy(
+        has_source_root(sess, "services/java"),
+        "the active file's own root is injected, not just the folder's default"
+      )
+      reset_tree_linked()
+    end)
+  end)
+
+  t.it("an aggregate vendor module keeps its multi-repo source roots", function()
+    with_link_io(function()
+      build_tree_no_git_module()
+      aosp_nav.set_opts({
+        android_root = BUILT,
+        aggregate_modules = { VENDOR },
+        kotlin = { enabled = false },
+        scope = "auto",
+      })
+      shim._cwd = BUILT
+      shim.shim.reset_stat_cache()
+      ar._reset_memo()
+      aosp_nav._clear_pinned_folders()
+      local ctx = aosp_nav._root_context(WIFI_FILE)
+      t.raw_eq(ctx.checkout, BUILT)
+      t.raw_eq(ctx.module_root, VENDOR, "the aggregate wins over the link anchor")
+      shim.set_active_file(WIFI_FILE, "java")
+      t.raw_eq(aosp_nav._current_file(BUILT), WIFI_FILE, "the aggregate file is claimed")
+      local agg_roots = require("aosp-nav.java.aggregate_roots")
+      local fs = require("aosp-nav.infra.fs")
+      agg_roots._reset_java_root_cache()
+      -- start_only_settings uses the warmed answer only (no BFS on FileType).
+      agg_roots.java_roots_under(BUILT, VENDOR, fs.io(), aosp_nav._store())
+      local settings = require("aosp-nav.session").start_only_settings(BUILT, VENDOR)
+      local paths = settings.project and settings.project.sourcePaths or {}
+      local function has(p)
+        for _, v in ipairs(paths) do
+          if v == p then
+            return true
+          end
+        end
+        return false
+      end
+      t.truthy(has("frameworks/base/java"), "the first repo's java root is injected")
+      t.truthy(has("packages/modules/Wifi/service/java"), "the second repo's java root is injected")
+      reset_opts_linked(nil)
+      reset_tree_linked()
+    end)
+  end)
+
+  t.it("an escaping-link module still belongs to its aggregate", function()
+    local fs = require("aosp-nav.infra.fs")
+    local agg_roots = require("aosp-nav.java.aggregate_roots")
+    local COARSE = "/tmp/aosp-nav-e2e-escaping-link"
+    local CHECKOUT = COARSE .. "/google/aosp"
+    local AGG = COARSE .. "/vendor/bundle"
+    local REAL_WIFI = COARSE .. "/packages/modules/Wifi"
+    local LINK = AGG .. "/packages/modules/Wifi"
+    local FILE = LINK .. "/service/java/com/android/server/wifi/Foo.java"
+
+    sh("rm -rf " .. COARSE)
+    mkdirs(COARSE .. "/.repo")
+    mkdirs(CHECKOUT .. "/out/soong")
+    touch(CHECKOUT .. "/out/soong/module_bp_java_deps.json")
+    mkdirs(AGG .. "/frameworks/base/java")
+    mkdirs(REAL_WIFI .. "/service/java/com/android/server/wifi")
+    mkdirs(AGG .. "/packages/modules")
+    sh(string.format("ln -s %q %q", REAL_WIFI, LINK))
+    touch(FILE)
+
+    local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
+    local real_list_dir = fs.list_dir
+    fs.is_symlink = function(p)
+      return p == LINK or real_is_symlink(p)
+    end
+    fs.realpath = function(p)
+      if p == LINK then
+        return REAL_WIFI
+      end
+      if p:find(LINK .. "/", 1, true) == 1 then
+        return REAL_WIFI .. p:sub(#LINK + 1)
+      end
+      return real_realpath(p)
+    end
+    -- The plain-Lua shim's find(1) does not descend into a symlink passed as
+    -- the search root; real uv.scandir does. Model that for the aggregate BFS.
+    fs.list_dir = function(p)
+      if p == LINK then
+        return real_list_dir(REAL_WIFI)
+      end
+      if p:find(LINK .. "/", 1, true) == 1 then
+        return real_list_dir(REAL_WIFI .. p:sub(#LINK + 1))
+      end
+      return real_list_dir(p)
+    end
+
+    aosp_nav.set_opts({
+      android_root = CHECKOUT,
+      aggregate_modules = { AGG },
+      kotlin = { enabled = false },
+      scope = "auto",
+    })
+    shim._cwd = CHECKOUT
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+    local ctx = aosp_nav._root_context(FILE)
+    t.raw_eq(ctx.checkout, CHECKOUT)
+    t.truthy(
+      ctx.real ~= nil and ctx.real:find(REAL_WIFI, 1, true) == 1,
+      "realpath escaped the aggregate"
+    )
+    t.raw_eq(ctx.module_root, AGG, "the opened path keeps the aggregate as module_root")
+    -- nvim 0.12 may hand us the canonicalized buffer name after the link
+    -- escapes; the reverse link map must still claim the aggregate.
+    local canonical = REAL_WIFI .. "/service/java/com/android/server/wifi/Foo.java"
+    local canon_ctx = aosp_nav._root_context(canonical)
+    t.raw_eq(canon_ctx.checkout, CHECKOUT)
+    t.raw_eq(canon_ctx.module_root, AGG, "the canonical escaped name keeps the aggregate")
+    shim.set_active_file(FILE, "java")
+    t.raw_eq(aosp_nav._current_file(CHECKOUT), FILE, "the escaped file is still claimed")
+
+    agg_roots._reset_java_root_cache()
+    agg_roots.java_roots_under(CHECKOUT, AGG, fs.io(), aosp_nav._store())
+    local settings = require("aosp-nav.session").start_only_settings(CHECKOUT, AGG)
+    local paths = settings.project and settings.project.sourcePaths or {}
+    local function has(p)
+      for _, v in ipairs(paths) do
+        if v == p then
+          return true
+        end
+      end
+      return false
+    end
+    t.truthy(has("frameworks/base/java"), "the sibling repo's java root is injected")
+    t.truthy(has("packages/modules/Wifi/service/java"), "the escaped repo's java root is injected")
+
+    -- The relaxation is aggregate-only: an unrelated plain project is still
+    -- rejected with an explicit android_root.
+    aosp_nav.set_opts({
+      android_root = CHECKOUT,
+      aggregate_modules = {},
+      kotlin = { enabled = false },
+      scope = "auto",
+    })
+    local plain = COARSE .. "/other/sibling/com/example/App.java"
+    mkdirs(COARSE .. "/other/sibling/com/example")
+    touch(plain)
+    shim.shim.reset_stat_cache()
+    shim._cwd = COARSE .. "/other/sibling"
+    local guard = aosp_nav._root_context(plain)
+    t.raw_eq(guard.checkout, nil, "the ownership guard is not weakened")
+    t.raw_eq(guard.module_root, nil)
+
+    fs.is_symlink, fs.realpath, fs.list_dir = real_is_symlink, real_realpath, real_list_dir
+    sh("rm -rf " .. COARSE)
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    aosp_nav._clear_pinned_folders()
+  end)
+
   t.it("an explicit android_root still rejects an unrelated plain Java project", function()
     build_tree_linked()
     reset_opts_linked(BUILT)
@@ -4905,6 +5122,11 @@ t.describe("E2E: externally linked vendor ownership", function()
     t.raw_eq(ctx.checkout, nil, "the ownership guard is still enforced")
     t.raw_eq(ctx.module_root, nil, "no jdt.ls workspace is claimed for an external project")
     shim.set_active_file(plain, "java")
+    t.raw_eq(
+      aosp_nav._current_file(BUILT),
+      nil,
+      "the unrelated external file is not claimed as the current AOSP file"
+    )
     shim.fire_filetype("java")
     t.falsy(sess_for(plain), "no session is started for the unrelated project")
     reset_opts_linked(nil)

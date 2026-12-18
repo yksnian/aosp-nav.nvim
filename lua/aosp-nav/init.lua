@@ -28,6 +28,7 @@ local checkout_mod = require("aosp-nav.java.checkout")
 local module_root_mod = require("aosp-nav.java.module_root")
 local agg_roots = require("aosp-nav.java.aggregate_roots")
 local guard_attach = require("aosp-nav.java.guard_attach")
+local jdt_uri = require("aosp-nav.java.jdt_uri")
 local jvm_lifecycle = require("aosp-nav.java.jvm_lifecycle")
 local hash = require("aosp-nav.infra.hash")
 
@@ -113,19 +114,69 @@ end
 -- to this instead of silently degrading to a root window.
 local last_aosp_file = nil
 
----The best AOSP file path for scope decisions: the current buffer when it
----lies under `root`, else the last one a trigger saw.
+-- Defined below with the ownership evidence (link scan, aggregates). The
+-- forward declaration lets current_aosp_file reuse that single source of
+-- truth without re-implementing a weaker path-prefix check.
+local root_context
+
+-- Claim memo. Session startup asks for the active file several times with
+-- the same (root, buffer); resolving ownership is deliberately thorough
+-- (realpath + anchor + .git walk), so repeat questions reuse the answer.
+-- A distinct sentinel stores NEGATIVE answers too: an unrelated external
+-- file must not be re-resolved on every call.
+local current_file_claims = {}
+local NIL_CLAIM = {}
+
+local function claim_key(root, name)
+  local r = type(root) == "string" and pathutil.normalize(root) or "<nil>"
+  local n = type(name) == "string" and name or "<nil>"
+  return r .. "\0" .. n
+end
+
+---The best AOSP file for scope decisions: the current buffer when it is
+---owned by `root`, else the last one a trigger saw. Ownership is the same
+---predicate root_context uses, so a vendor file reached through a checkout
+---symlink is claimed even after nvim canonicalizes its buffer name, while an
+---unrelated external Java project stays unclaimed under an explicit root.
 local function current_aosp_file(root)
-  local ok, name = pcall(vim.api.nvim_buf_get_name, 0)
-  if ok and name ~= nil and name ~= "" then
-    if root == nil or pathutil.is_within(root, name) then
+  local function claim(name)
+    if type(name) ~= "string" or name == "" then
+      return nil
+    end
+    if root == nil then
       return name
     end
+    local key = claim_key(root, name)
+    local cached = current_file_claims[key]
+    if cached ~= nil then
+      if cached == NIL_CLAIM then
+        return nil
+      end
+      return cached
+    end
+    -- Go through the exported hook so tests can count resolutions without
+    -- changing production semantics.
+    local ok, ctx = pcall(M._root_context, name)
+    local result = nil
+    if
+      ok
+      and type(ctx) == "table"
+      and ctx.checkout ~= nil
+      and pathutil.normalize(ctx.checkout) == pathutil.normalize(root)
+    then
+      result = name
+    end
+    current_file_claims[key] = result == nil and NIL_CLAIM or result
+    return result
   end
-  if last_aosp_file and (root == nil or pathutil.is_within(root, last_aosp_file)) then
-    return last_aosp_file
+  local ok, name = pcall(vim.api.nvim_buf_get_name, 0)
+  if ok then
+    local claimed = claim(name)
+    if claimed ~= nil then
+      return claimed
+    end
   end
-  return nil
+  return claim(last_aosp_file)
 end
 
 ---Canonicalize an explicit android_root. detect_aosp_root() already returns
@@ -251,6 +302,65 @@ end
 -- projects never pay for it.
 local linked_targets_by_checkout = {}
 
+-- Aggregate entry -> its symlinks and their canonical targets. A module
+-- directory inside an aggregate can point OUT of it; nvim 0.12 canonicalizes
+-- the buffer name, so the only remaining proof of ownership is the link we
+-- followed when the user opened the file. Bounded and memoized like the
+-- checkout link scan.
+local aggregate_links_by_entry = {}
+
+local function aggregate_escape_forms(aggs, real, io_)
+  if real == nil or type(aggs) ~= "table" or #aggs == 0 then
+    return {}
+  end
+  local list_dir, is_symlink, is_dir = io_.list_dir, io_.is_symlink, io_.is_dir
+  local realpath = io_.realpath
+  if
+    type(list_dir) ~= "function"
+    or type(is_symlink) ~= "function"
+    or type(realpath) ~= "function"
+  then
+    return {}
+  end
+  local out = {}
+  for _, entry in ipairs(aggs) do
+    local abs = pathutil.normalize(entry.abs or "")
+    if abs ~= "" then
+      local links = aggregate_links_by_entry[abs]
+      if links == nil then
+        links = {}
+        local queue = { { dir = abs, depth = 0 } }
+        local qi = 1
+        while qi <= #queue do
+          local job = queue[qi]
+          qi = qi + 1
+          for _, name in ipairs(list_dir(job.dir) or {}) do
+            if name ~= ".git" and name ~= ".repo" and name ~= "out" and name ~= "node_modules" then
+              local p = pathutil.join(job.dir, name)
+              if is_symlink(p) then
+                local ok, target = pcall(realpath, p)
+                if ok and type(target) == "string" and target ~= "" then
+                  links[#links + 1] =
+                    { link = pathutil.normalize(p), target = pathutil.normalize(target) }
+                end
+              elseif job.depth < 5 and type(is_dir) == "function" and is_dir(p) then
+                queue[#queue + 1] = { dir = p, depth = job.depth + 1 }
+              end
+            end
+          end
+        end
+        aggregate_links_by_entry[abs] = links
+      end
+      for _, pair in ipairs(links) do
+        if pathutil.is_within(pair.target, real) then
+          out[#out + 1] = pathutil.normalize(pair.link .. real:sub(#pair.target + 1))
+        end
+      end
+    end
+  end
+  return out
+end
+
 ---@param checkout string canonical checkout
 ---@param io_ table injected filesystem facade
 ---@return string[] canonical symlink targets directly below the checkout
@@ -286,6 +396,29 @@ local function linked_targets(checkout, io_)
   return out
 end
 
+---Canonical link targets that contain `real`; these are the ownership
+---anchors a document can use as its module root when it has no `.git` of its
+---own. Reuses the memoized shallow scan, so no extra walking is done.
+---@param checkout string|nil canonical checkout
+---@param real string|nil canonical document path
+---@param io_ table injected filesystem facade
+---@return string[] most specific anchors first
+local function owned_link_anchors(checkout, real, io_)
+  if checkout == nil or real == nil then
+    return {}
+  end
+  local out = {}
+  for _, target in ipairs(linked_targets(checkout, io_)) do
+    if pathutil.is_within(target, real) then
+      out[#out + 1] = target
+    end
+  end
+  table.sort(out, function(a, b)
+    return #a > #b
+  end)
+  return out
+end
+
 local function buffer_buftype()
   if vim == nil or vim.api == nil or vim.api.nvim_buf_get_option == nil then
     return ""
@@ -309,7 +442,7 @@ end
 ---explicit-android_root guard still rejects it.
 ---@param seed string|nil buffer name / path
 ---@return table { checkout, module_root, aggregates, real, cwd }
-local function root_context(seed)
+root_context = function(seed)
   local io_ = fs.io()
   local real = nil
   if type(seed) == "string" and seed ~= "" then
@@ -347,35 +480,78 @@ local function root_context(seed)
     end
   end
   local aggs = checkout ~= nil and ensure_aggregates(checkout, real, cwd) or {}
-  local owns = false
+  local aggregate_forms = {}
+  local seed_norm = type(seed) == "string" and seed ~= "" and pathutil.normalize(seed) or nil
+  local owns, cheap_owns = false, false
   if checkout ~= nil then
     if
       (real ~= nil and pathutil.is_within(checkout, real))
       or (type(seed) == "string" and seed ~= "" and pathutil.is_within(checkout, seed))
     then
-      owns = true
+      owns, cheap_owns = true, true
     else
       for _, entry in ipairs(aggs) do
-        if real ~= nil and pathutil.is_within(entry.abs, real) then
-          owns = true
+        -- A module directory inside an aggregate may be a symlink whose
+        -- realpath escapes it. The path the user opened still lies inside the
+        -- aggregate, so accept either coordinate here. Only aggregate entries
+        -- get this relaxation; the ordinary checkout guard above stays strict.
+        if
+          (real ~= nil and pathutil.is_within(entry.abs, real))
+          or (seed_norm ~= nil and pathutil.is_within(entry.abs, seed_norm))
+        then
+          owns, cheap_owns = true, true
           break
         end
       end
-      -- No aggregate: the checkout may still own the document through a
-      -- shallow symlink whose canonical target contains it.
-      if not owns and real ~= nil then
-        for _, target in ipairs(linked_targets(checkout, io_)) do
-          if pathutil.is_within(target, real) then
-            owns = true
+      if not owns then
+        -- The opened path may itself be a checkout alias of the aggregate
+        -- (e.g. checkout/vendor/bundle -> ../vendor/bundle). An ancestor's
+        -- realpath still names the aggregate even when the module escapes it.
+        for _, form in ipairs(module_root_mod.aggregate_seed_forms(seed, aggs, io_)) do
+          for _, entry in ipairs(aggs) do
+            if pathutil.is_within(entry.abs, form) then
+              owns, cheap_owns = true, true
+              break
+            end
+          end
+          if owns then
+            break
+          end
+        end
+      end
+      if not owns then
+        -- nvim 0.12 may hand us the CANONICAL buffer name after a module link
+        -- escaped the aggregate. Map the real path back through that link.
+        aggregate_forms = aggregate_escape_forms(aggs, real, io_)
+        for _, form in ipairs(aggregate_forms) do
+          for _, entry in ipairs(aggs) do
+            if pathutil.is_within(entry.abs, form) then
+              owns, cheap_owns = true, true
+              break
+            end
+          end
+          if owns then
             break
           end
         end
       end
     end
   end
+  -- Only an out-of-tree candidate pays for the shallow link scan. Its targets
+  -- prove ownership AND become the module-root fallback when the external
+  -- tree has no `.git` of its own. In-tree/aggregate documents keep the old
+  -- zero-walk path.
+  local anchors = {}
+  if checkout ~= nil and not cheap_owns then
+    anchors = owned_link_anchors(checkout, real, io_)
+    if #anchors > 0 then
+      owns = true
+    end
+  end
   if not owns then
     checkout = nil
     aggs = {}
+    anchors = {}
   end
   local module_root = nil
   if checkout ~= nil then
@@ -383,6 +559,9 @@ local function root_context(seed)
       cfg = cfg,
       checkout = checkout,
       aggregates = aggs,
+      seed = seed,
+      aggregate_forms = aggregate_forms,
+      anchors = anchors,
       io = io_,
       buftype = buffer_buftype(),
       cwd = cwd,
@@ -400,6 +579,9 @@ local function root_context(seed)
   }
 end
 M._root_context = root_context
+-- Test/diagnostic hook: the same ownership predicate session uses when it
+-- asks for the active AOSP source file.
+M._current_file = current_aosp_file
 
 ---Checkout anchor for commands, caches and diagnostics. Falls back to the
 ---legacy detector only when the two-level resolver names no checkout.
@@ -435,12 +617,16 @@ local function effective_folder(root)
   if not ok_real then
     real = nil
   end
+  local io_ = fs.io()
   local aggs = ensure_aggregates(root, real, cwd)
   local ok, folder = pcall(module_root_mod.module_root_for, seed, {
     cfg = get_cfg() or {},
     checkout = root,
     aggregates = aggs,
-    io = fs.io(),
+    seed = seed,
+    aggregate_forms = aggregate_escape_forms(aggs, real, io_),
+    anchors = owned_link_anchors(root, real, io_),
+    io = io_,
     cwd = cwd,
   })
   if ok and type(folder) == "string" and folder ~= "" then
@@ -453,6 +639,8 @@ end
 function M._clear_pinned_folders()
   aggregates_by_checkout = {}
   linked_targets_by_checkout = {}
+  aggregate_links_by_entry = {}
+  current_file_claims = {}
   checkout_mod._reset_memo()
   agg_roots._reset_java_root_cache()
   last_aosp_file = nil
@@ -463,6 +651,13 @@ end
 ---other session-facing path.
 local function aosp_root_for_client(folder)
   return checkout_for(folder)
+end
+
+---Default project name for a jdt.ls client root. Mirrors the suffix the
+---wrapper below adds; jdt_uri uses it for ?=<project> reverse lookup until
+---jdtls_opts installs the actual (possibly user-overridden) wrapper.
+function M._project_name_of(folder)
+  return jdt_uri._default_project_name(aosp_root_for_client(folder), folder)
 end
 
 ---Layer the derived java settings onto every shape jdt.ls may read at
@@ -968,6 +1163,8 @@ function M.setup(opts)
       cfg._guard_exclusions = nil
       aggregates_by_checkout = {}
       linked_targets_by_checkout = {}
+      aggregate_links_by_entry = {}
+      current_file_claims = {}
       checkout_mod._reset_memo()
       session.rerun_all()
     end,
@@ -1031,6 +1228,8 @@ function M.set_opts(opts)
   C.opts = config_mod.merge(opts)
   aggregates_by_checkout = {}
   linked_targets_by_checkout = {}
+  aggregate_links_by_entry = {}
+  current_file_claims = {}
   checkout_mod._reset_memo()
   if vim and vim.api then
     pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "AospNavOptionsChanged" })
@@ -1107,6 +1306,10 @@ end
 ---the window is the VS Code "workspace folder = AOSP" setup — the same base
 ---for sourcePaths, the invisible project and the stale-project heal.
 function M.jdtls_opts(opts)
+  -- Decorated-view buffers need a tall placeholder before the async fill so
+  -- the jump UI's synchronous set_cursor cannot land past the buffer end.
+  -- The install is idempotent; no jdt.ls work happens on a plain opts call.
+  jdt_uri.install_handlers(M._project_name_of)
   -- A cold scope must NOT derive the full fragment here: this hook runs on
   -- the first Java buffer's FileType load chain, and the ~2 s index decode
   -- used to block the file from appearing. Use the cheap start-only fragment
@@ -1211,6 +1414,9 @@ function M.jdtls_opts(opts)
     return name .. "-" .. hash.djb2(pathutil.normalize(root) .. "\0" .. pathutil.normalize(folder))
   end
   project_name_bases[wrapped_project_name] = base_project_name
+  -- Keep the reverse lookup in sync with the name LazyVim will actually use
+  -- for this client root (including a user-supplied project_name hook).
+  jdt_uri.install_handlers(wrapped_project_name)
   opts.project_name = wrapped_project_name
   -- Resolve the -data dir LazyVim will hand to jdt.ls, so the orphan reaper
   -- targets exactly the workspace about to be started. This reads the very

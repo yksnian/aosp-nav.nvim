@@ -60,21 +60,29 @@ local function nearest_bp_dir(start, root, io_)
 end
 
 ---Derive the single source root for one unbuilt module, given a seed (the
----active file or a selected module dir). Returns a path relative to `root`,
----or nil when no build file / source dir can be found. Never scans the tree.
-local function derive_root_from(seed, root, io_)
-  local module = nearest_bp_dir(seed, root, io_)
+---active file or a selected module dir). The build-file walk stops at
+---`boundary` (the effective module root), never above it. Returns a path
+---relative to `root`, or an absolute path when the module is an externally
+---linked tree outside the checkout; nil only when no build file / source dir
+---can be found. Never scans the tree.
+local function derive_root_from(seed, root, boundary, io_)
+  local module = nearest_bp_dir(seed, boundary or root, io_)
   if module == nil then
     return nil
   end
+  -- Both forms are accepted by resolve_source_roots; canonical_rel below
+  -- re-bases either one against the jdt.ls client root.
+  local function entry(p)
+    return pathutil.relative(root, p) or p
+  end
   local base = pathutil.basename(module)
   if base == "java" or base == "src" or base == "kotlin" then
-    return pathutil.relative(root, module)
+    return entry(module)
   end
   for _, rel in ipairs(NO_INDEX_SOURCE_DIRS) do
     local p = pathutil.join(module, rel)
     if io_.is_dir(p) then
-      return pathutil.relative(root, p) -- first match only, see the comment above
+      return entry(p) -- first match only, see the comment above
     end
   end
   return nil
@@ -94,9 +102,12 @@ local function derive_no_index_roots(root, file, folder, modules, io_)
       out[#out + 1] = p
     end
   end
-  add(derive_root_from(file or folder, root, io_))
+  -- A canonical external buffer is outside `root` but inside `folder`, so
+  -- the module root is the correct walk boundary for it. Configured modules
+  -- stay root-relative as before.
+  add(derive_root_from(file or folder, root, folder, io_))
   for _, m in ipairs(modules or {}) do
-    add(derive_root_from(pathutil.join(root, m), root, io_))
+    add(derive_root_from(pathutil.join(root, m), root, root, io_))
   end
   return out
 end
@@ -220,7 +231,7 @@ function M.collect_desired(cfg, root, folder, explicit_modules, io_, load_index,
     if #active == 0 then
       -- Generated-only modules have no .java srcs in the index; the build
       -- file is still a reliable boundary for the file being edited.
-      local derived = derive_root_from(current_file, root, io_)
+      local derived = derive_root_from(current_file, root, folder, io_)
       if derived ~= nil then
         active[1] = derived
       end

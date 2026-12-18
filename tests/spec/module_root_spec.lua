@@ -200,6 +200,84 @@ t.describe("module_root: nearest .git project", function()
     api.file(plain)
     t.raw_eq(mr.module_root_for(plain, ctx(io_)), AOSP)
   end)
+
+  t.it("an external file without .git falls back to its ownership anchor", function()
+    local io_, api = fixture()
+    local wifi = AGG_REAL .. "/packages/modules/Wifi"
+    local service = wifi .. "/service"
+    local file = service .. "/java/com/android/server/wifi/Foo.java"
+    api.file(file)
+    t.raw_eq(
+      mr.module_root_for(file, ctx(io_, { anchors = { AGG_REAL } })),
+      AGG_REAL,
+      "the linked vendor root is a stable module root"
+    )
+    t.raw_eq(
+      mr.module_root_for(file, ctx(io_, { anchors = { AGG_REAL, service } })),
+      service,
+      "the most specific ownership anchor wins"
+    )
+    -- Default semantics are unchanged: an explicit .git project beats the
+    -- anchor, and an aggregate beats both.
+    api.git_dir(service)
+    t.raw_eq(mr.module_root_for(file, ctx(io_, { anchors = { AGG_REAL } })), service)
+    t.raw_eq(
+      mr.module_root_for(
+        file,
+        ctx(io_, { anchors = { AGG_REAL }, aggregates = { { abs = wifi } } })
+      ),
+      wifi,
+      "the aggregate branch keeps priority"
+    )
+  end)
+
+  t.it("an escaping-link module keeps its aggregate module root", function()
+    local io_, api = fixture()
+    -- The aggregate contains a link whose realpath ESCAPES it: the module is
+    -- canonicalized outside the aggregate, but the opened path is inside it.
+    local escaped = ROOT .. "/packages/modules/Wifi"
+    local link = AGG_REAL .. "/packages/modules/Wifi"
+    local file = link .. "/service/java/com/android/server/wifi/Foo.java"
+    api.alias(link, escaped)
+    api.git_dir(escaped) -- the old path would pick this .git project
+    api.file(escaped .. "/service/java/com/android/server/wifi/Foo.java")
+    local c = ctx(io_, {
+      aggregates = { { abs = AGG_REAL } },
+      seed = file,
+    })
+    t.raw_eq(mr.module_root_for(file, c), AGG_REAL, "the lexical aggregate path wins")
+    -- The canonical path alone is NOT enough: another aggregate entry outside
+    -- the escaped tree must not claim it.
+    c.aggregates = { { abs = escaped .. "/service" } }
+    t.raw_eq(mr.module_root_for(file, c), escaped .. "/service", "the canonical match still works")
+    -- A canonicalized buffer name outside the aggregate can be mapped back
+    -- through the escaping link by the caller.
+    local canonical = escaped .. "/service/java/com/android/server/wifi/Foo.java"
+    t.raw_eq(
+      mr.module_root_for(
+        canonical,
+        ctx(io_, {
+          aggregates = { { abs = AGG_REAL } },
+          seed = canonical,
+          aggregate_forms = { file },
+        })
+      ),
+      AGG_REAL,
+      "the reverse link form keeps the aggregate root"
+    )
+  end)
+
+  t.it("an anchor containing the checkout is never used (no common-ancestor lift)", function()
+    local io_, api = fixture()
+    local file = AGG_REAL .. "/packages/modules/Wifi/service/java/Foo.java"
+    api.file(file)
+    t.raw_eq(mr.module_root_for(file, ctx(io_, { anchors = { ROOT } })), nil)
+    t.raw_eq(
+      mr.module_root_for(file, ctx(io_, { anchors = { ROOT, AGG_REAL } })),
+      AGG_REAL,
+      "only the anchor below the checkout is accepted"
+    )
+  end)
 end)
 
 t.describe("module_root: aggregates and scope escape hatch", function()
