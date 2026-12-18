@@ -76,8 +76,9 @@ Most values are derived from the tree, so `opts = {}` is usually enough:
 ```lua
 require("aosp-nav").setup({
   enabled = true,
-  android_root = nil,           -- omit to auto-detect the tree from the open file
-  scope = "auto",               -- "auto" or "tree"
+  android_root = nil,           -- nil = auto-detect; or a path fragment such as "google/aosp"
+  scope = "auto",               -- compat window scope ("auto" | "tree")
+  aggregate_modules = {},       -- e.g. { "vendor/bundle", { path = "vendor/bundle", checkout = "google/aosp" } }
   exclude = { jars = {}, paths = {}, globs = {} },   -- extra jar filters (also applied to the closure)
   source_roots = {},            -- extra source directories
   kotlin = { enabled = true },
@@ -86,8 +87,16 @@ require("aosp-nav").setup({
 })
 ```
 
-- `scope = "auto"` (default) derives the scope from your cwd / current file and pins it on first use — light when you work inside one module.
-- `scope = "tree"` always uses the whole checkout — steadier when you jump between modules or open files from history.
+| Option | Default | Type | Meaning |
+| --- | --- | --- | --- |
+| `android_root` | `nil` | `string` | Checkout anchor for jar/index/cache. Either an absolute path or a **relative path fragment** such as `"google/aosp"` — the fragment is matched against the document, cwd and built-subtree tails, so no machine-specific prefix is needed. Omit to auto-detect. It never becomes the jdt.ls `root_dir`. |
+| `aggregate_modules` | `{}` | list of `string` or `{ path = string, checkout = string? }` | Directories that hold several independent `.git` repos but must be treated as ONE module. Strings are directories; the table form additionally pins the checkout that owns them. Relative paths (including the `checkout` field) are path fragments resolved against the detected tree; entries are canonicalized at setup, deduplicated and matched most-specific-first. |
+
+- Two default rules for the jdt.ls `root_dir`: **opening from the AOSP checkout top uses that checkout as the root** (root window), and **opening from anywhere else — another directory or the history picker — uses the nearest `.git` project directory** of the file's canonical (realpath) path. It is never lifted to a common ancestor, so a sibling checkout (e.g. `other/sibling`) never borrows another checkout's classpath. Set `aggregate_modules` to opt a directory such as `vendor/bundle` (which contains `.git` repos under `frameworks/base`, `build/core`, `drony`, ...) into a single module instead; its real `java/` and `kotlin/` roots are discovered by a bounded walk.
+- **Parallel checkouts:** when one coarse `.repo` ancestor hosts several independently built trees, auto-detection cannot tell which checkout owns the build outputs. Set `android_root` to a fragment like `"google/aosp"` (or an absolute path) to name the one you want — no machine-specific prefix, no ambiguity warning. Otherwise a deterministic candidate is chosen and a warning is logged.
+- `scope` is a compatibility key for the jdt.ls root: `"auto"` keeps the two defaults above; `"tree"` forces the checkout top for in-checkout files regardless of cwd. A checkout-top cwd never claims a document whose canonical URI is outside the checkout, because jdt.ls only indexes files covered by its workspace folder.
+- `scope = "auto"` (default) derives the window scope from your cwd / current file and pins it on first use — light when you work inside one module.
+- `scope = "tree"` always uses the whole checkout for the window scope — steadier when you jump between modules or open files from history.
 - `exclude` rules you configure are applied both to the soong scan and to the final closure/fallback classpath. Built-in defaults are only used by the scan. Before a user rule removes a jar from the closure, the plugin checks its class list: a jar whose classes have no other provider is kept with a warning in `:Aosp` / `L` (the same happens if the class list cannot be read).
 - `:AospModules` or `source_roots` chooses the modules whose real sources you can jump into; everything else still resolves through jars.
 - Java autobuild is derived automatically (off for whole-tree scope); `:Aosp` shows why.

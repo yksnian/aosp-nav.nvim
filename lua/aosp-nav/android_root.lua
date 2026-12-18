@@ -267,7 +267,7 @@ end
 
 ---Nearest built checkout on the ANCESTOR chain of `root` (root itself
 ---excluded). Walking only parents — never siblings — keeps a built sibling
----(qssi) from being chosen for a source-only alias under a different tree.
+---(sibling) from being chosen for a source-only alias under a different tree.
 ---This models a source-only directory nested inside a built checkout: e.g.
 ---a vendor alias is a REAL directory whose `build` is a symlink into the built
 ---checkout above it, so it satisfies the primary signature but has no out/ of
@@ -303,7 +303,7 @@ local built_ancestor = M.built_ancestor
 ---its own path chain. This stays inside the seed's tree — a sibling checkout
 ---or an unrelated cwd tree is never claimed.
 ---
----A seed root that IS built always wins: opening a sibling checkout (qssi)
+---A seed root that IS built always wins: opening a sibling checkout (sibling)
 ---from an aosp cwd must stay on the sibling, not the cwd's tree. A seed
 ---outside any AOSP tree stays outside — cwd is only a fallback, never a way
 ---to claim an unrelated Java project.

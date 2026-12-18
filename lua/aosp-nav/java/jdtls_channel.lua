@@ -86,100 +86,17 @@ local function contains(list, val)
   return false
 end
 
--- An AOSP checkout whose jdt.ls workspace folder was lifted to a common
--- ancestor (out-of-tree symlinked vendor source) keeps its own session/root.
--- The registry maps the LIFTED folder back to the AOSP roots allowed to use
--- it, so a sibling independent checkout (qcom/qssi) under the same ancestor
--- never borrows this client's jars/sourcePaths.
-local workspace_roots = {} -- lifted folder -> { [aosp root] = true }
-local active_root_by_workspace = {} -- lifted folder -> most recent AOSP root
-
----@param root string AOSP root (session/cache/jar anchor)
----@param workspace string|nil jdt.ls workspace folder
-function M.register_workspace(root, workspace)
-  if root == nil or workspace == nil then
-    return
-  end
-  root = pathutil.normalize(root)
-  workspace = pathutil.normalize(workspace)
-  if workspace == root then
-    return
-  end
-  local set = workspace_roots[workspace]
-  if set == nil then
-    set = {}
-    workspace_roots[workspace] = set
-  end
-  set[root] = true
-  -- One jdt.ls client per nvim session: the most recently resolved checkout
-  -- owns the lifted workspace. Sibling checkouts under the same ancestor must
-  -- not silently share its data dir or classpath.
-  active_root_by_workspace[workspace] = root
-end
-
-function M.active_root_for_workspace(ws)
-  if ws == nil then
-    return nil
-  end
-  return active_root_by_workspace[pathutil.normalize(ws)]
-end
-
-function M.workspace_for_root(root)
-  if root == nil then
-    return nil
-  end
-  root = pathutil.normalize(root)
-  for ws, set in pairs(workspace_roots) do
-    if set[root] then
-      return ws
-    end
-  end
-  return nil
-end
-
----AOSP roots sharing a lifted workspace (sorted for stable project names).
-function M.aosp_roots_for_workspace(ws)
-  if ws == nil then
-    return {}
-  end
-  local set = workspace_roots[pathutil.normalize(ws)] or {}
-  local roots = {}
-  for root in pairs(set) do
-    roots[#roots + 1] = root
-  end
-  table.sort(roots)
-  return roots
-end
-
----Does a client rooted at `dir` belong to AOSP root `root`?
----Normal layout: client dir is inside/below the checkout. Lifted layout:
----client dir is an ANCESTOR of the checkout, but only for registered roots.
+---Strict client binding: the session key and the client's root_dir must be
+---the SAME module_root. There is no lifted workspace registry any more; a
+---client rooted elsewhere is a different project and gets no push.
+---@param root string module_root (session key)
+---@param dir string|nil client root_dir
+---@return boolean
 function M.root_matches_client(root, dir)
   if root == nil or dir == nil then
     return false
   end
-  root = pathutil.normalize(root)
-  dir = pathutil.normalize(dir)
-  if root == dir or pathutil.is_within(root, dir) then
-    return true
-  end
-  if pathutil.is_within(dir, root) then
-    local set = workspace_roots[dir]
-    if set == nil or not set[root] then
-      return false
-    end
-    -- If two sibling checkouts were lifted to this ancestor, only the one
-    -- currently using the client may claim it.
-    local active = active_root_by_workspace[dir]
-    return active == nil or active == root
-  end
-  return false
-end
-
----Test hook: forget lifted-workspace registrations.
-function M._reset_workspaces()
-  workspace_roots = {}
-  active_root_by_workspace = {}
+  return pathutil.normalize(root) == pathutil.normalize(dir)
 end
 
 local function client_for(root)
@@ -929,9 +846,8 @@ function M.reload_stale_sources(
     return false
   end
   local dir = client.config and client.config.root_dir
-  -- `folder` is the AOSP session scope; a lifted workspace uses its common
-  -- ancestor as the Eclipse project location instead.
-  local expected = M.workspace_for_root(root) or folder
+  -- `folder` IS the client root (module_root); no lift is applied.
+  local expected = folder
   if dir == nil or pathutil.normalize(dir) ~= pathutil.normalize(expected) then
     return false
   end

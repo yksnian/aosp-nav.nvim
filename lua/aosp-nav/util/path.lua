@@ -171,4 +171,76 @@ function M.starts_with(p, prefix)
   return p:sub(1, #prefix) == prefix
 end
 
+---Resolve a relative PATH FRAGMENT (e.g. "google/aosp" or "vendor/bundle")
+---into an absolute directory, using the caller's known absolute paths as
+---seeds. This lets configuration stay portable across machines: the user
+---names the checkout by its distinguishing tail instead of a full path.
+---
+---Two match forms, both on path-segment boundaries (so "aosp" never matches
+---"not-aosp"):
+---  1. an ancestor of a seed already ends in `/<fragment>`;
+---  2. `<ancestor>/<fragment>` exists as a directory (needs io.is_dir).
+---
+---Seeds are tried in order, their ancestors deepest-first. `io` is optional
+---`{ is_dir = fn }`; without it only form (1) can succeed, which keeps the
+---helper pure and usable from config normalization under plain Lua.
+---@param fragment string relative path fragment (absolute -> nil)
+---@param seeds table|nil absolute paths (files or dirs)
+---@param io_ table|nil { is_dir = fn }
+---@return string|nil absolute directory
+function M.match_fragment(fragment, seeds, io_)
+  if type(fragment) ~= "string" or fragment == "" or M.is_absolute(fragment) then
+    return nil
+  end
+  fragment = M.normalize(fragment)
+  if fragment == "." or fragment == ".." or fragment:sub(1, 3) == "../" then
+    return nil
+  end
+  local suffix = "/" .. fragment
+  local is_dir = type(io_) == "table" and io_.is_dir or nil
+  local seen = {}
+
+  local function consider(dir)
+    dir = M.normalize(dir)
+    if not M.is_absolute(dir) or seen[dir] then
+      return nil
+    end
+    seen[dir] = true
+    if dir:sub(-#suffix) == suffix then
+      return dir
+    end
+    if is_dir ~= nil then
+      local ok, yes = pcall(is_dir, M.join(dir, fragment))
+      if ok and yes == true then
+        return M.join(dir, fragment)
+      end
+    end
+    return nil
+  end
+
+  for _, seed in ipairs(seeds or {}) do
+    if type(seed) == "string" and seed ~= "" then
+      local p = M.normalize(seed)
+      if M.is_absolute(p) then
+        while p ~= "/" and p ~= "." do
+          local hit = consider(p)
+          if hit ~= nil then
+            return hit
+          end
+          local parent = M.parent(p)
+          if parent == p then
+            break
+          end
+          p = parent
+        end
+        local hit = consider("/")
+        if hit ~= nil then
+          return hit
+        end
+      end
+    end
+  end
+  return nil
+end
+
 return M

@@ -107,11 +107,11 @@ t.describe("detect_aosp_root", function()
     ar._reset_memo()
     local outer = "/t/siblings"
     local aosp = path.join(outer, "google/aosp")
-    local qssi = path.join(outer, "soc/qcom/qssi")
+    local sibling = path.join(outer, "soc/other/sibling")
     local dirs = {
       [path.join(outer, ".repo")] = true,
       [path.join(aosp, "out/soong/.intermediates")] = true,
-      [path.join(qssi, "out/soong/.intermediates")] = true,
+      [path.join(sibling, "out/soong/.intermediates")] = true,
     }
     local is_dir = function(p)
       return dirs[p] == true
@@ -121,7 +121,7 @@ t.describe("detect_aosp_root", function()
     end
     t.raw_eq(ar.detect_aosp_root(path.join(aosp, "frameworks/base/A.java"), is_dir, is_file), aosp)
     ar._reset_memo()
-    t.raw_eq(ar.detect_aosp_root(path.join(qssi, "packages/B.java"), is_dir, is_file), qssi)
+    t.raw_eq(ar.detect_aosp_root(path.join(sibling, "packages/B.java"), is_dir, is_file), sibling)
   end)
 
   t.it("uses module_bp_java_deps.json as a strong built marker", function()
@@ -295,8 +295,8 @@ t.describe("resolve_root", function()
     ar._reset_memo()
     local outer = "/t/alias-siblings"
     local aosp = path.join(outer, "google/aosp")
-    local qssi = path.join(outer, "soc/qssi")
-    local alias = path.join(qssi, "vendor/device") -- source-only, under qssi
+    local sibling = path.join(outer, "soc/sibling")
+    local alias = path.join(sibling, "vendor/device") -- source-only, under sibling
     local dirs = {
       [path.join(alias, "build/soong")] = true,
       [path.join(aosp, "out/soong/.intermediates")] = true,
@@ -326,11 +326,11 @@ t.describe("resolve_root", function()
     ar._reset_memo()
     local outer = "/t/siblings"
     local aosp = path.join(outer, "google/aosp")
-    local qssi = path.join(outer, "soc/qssi")
+    local sibling = path.join(outer, "soc/sibling")
     local dirs = {
       [path.join(outer, ".repo")] = true,
       [path.join(aosp, "out/soong/.intermediates")] = true,
-      [path.join(qssi, "out/soong/.intermediates")] = true,
+      [path.join(sibling, "out/soong/.intermediates")] = true,
     }
     local is_dir = function(p)
       return dirs[p] == true
@@ -338,7 +338,7 @@ t.describe("resolve_root", function()
     local is_file = function()
       return false
     end
-    t.raw_eq(ar.resolve_root(path.join(qssi, "packages/B.java"), aosp, is_dir, is_file), qssi)
+    t.raw_eq(ar.resolve_root(path.join(sibling, "packages/B.java"), aosp, is_dir, is_file), sibling)
   end)
 
   t.it("falls back to the seed root when neither tree is built", function()

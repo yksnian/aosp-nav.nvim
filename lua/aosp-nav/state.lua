@@ -33,8 +33,10 @@ M.Store = Store
 ---Version stamped onto every derived start-settings fragment written below.
 ---session.settings_base_key() carries the same number, so bumping it makes
 ---every older record miss its key; the explicit field lets the reader reject
----pre-v2 records even if a caller reuses an old key by hand.
-local SETTINGS_FRAGMENT_VERSION = 2
+---pre-v3 records even if a caller reuses an old key by hand.
+---v4 invalidates v3 fragments: their scope key was the old effective folder,
+---which collides with the new module_root in subtree/aggregate layouts.
+local SETTINGS_FRAGMENT_VERSION = 4
 M.SETTINGS_FRAGMENT_VERSION = SETTINGS_FRAGMENT_VERSION
 
 function Store.new(base_dir)
@@ -716,8 +718,8 @@ function Store:migrate_legacy_settings(root)
 end
 
 ---Atomically write the cached start-settings fragment for one scope.
----The version is stamped centrally so no caller can accidentally leave a
----v2-shaped record (jars + sp) looking like an old v1 fragment. Callers that
+---The version is stamped centrally so no caller can accidentally leave an
+---older-shaped record (jars + sp) looking like a v1 fragment. Callers that
 ---do not supply jars/sp still get a versioned record, but session treats it
 ---as a miss until the expensive derivation has run again.
 function Store:write_settings(root, value, scope)

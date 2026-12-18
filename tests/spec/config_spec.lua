@@ -44,6 +44,141 @@ t.describe("config.merge", function()
   end)
 end)
 
+t.describe("config.aggregate_modules", function()
+  t.it("defaults to an empty list (strict nearest-.git roots)", function()
+    local c = config.merge({})
+    t.same_list(c.aggregate_modules, {})
+    t.raw_eq(config.defaults.aggregate_modules ~= nil, true)
+    c.aggregate_modules[1] = "mutated"
+    t.same_list(config.merge({}).aggregate_modules, {}, "merge deep-copies the default list")
+  end)
+
+  t.it("is a list option: user lists replace, never append", function()
+    local c = config.merge({ aggregate_modules = { "vendor/bundle", "other/sibling" } })
+    t.same_list(c.aggregate_modules, { "vendor/bundle", "other/sibling" })
+    local d = config.merge({ aggregate_modules = { { path = "vendor/x" } } })
+    t.raw_eq(#d.aggregate_modules, 1)
+    t.raw_eq(d.aggregate_modules[1].path, "vendor/x")
+  end)
+
+  t.it("normalizes, dedupes, sorts longest-first and warns once", function()
+    local cfg = config.merge({
+      android_root = "/t/android17",
+      aggregate_modules = {
+        "vendor/bundle",
+        {
+          path = "/t/android17/vendor/bundle/frameworks/base",
+          checkout = "/t/android17/google/aosp",
+        },
+        "/t/android17/vendor/bundle", -- canonical duplicate of the first
+        "/t/android17/missing", -- nonexistent
+        42, -- wrong type
+        { path = "/t/android17/vendor/bundle/frameworks", checkout = "/t/nope" },
+      },
+    })
+    local warns = {}
+    local norm = config.normalize_aggregate_modules(cfg, {
+      canon = function(p)
+        if p == "/t/android17/missing" or p == "/t/nope" then
+          return nil
+        end
+        return p
+      end,
+      is_dir = function(p)
+        return p ~= "/t/android17/missing" and p ~= "/t/nope"
+      end,
+      warn = function(msg)
+        warns[#warns + 1] = msg
+      end,
+    })
+    t.raw_eq(#norm, 2, "only the two valid canonical directories survive")
+    t.raw_eq(norm[1].abs, "/t/android17/vendor/bundle/frameworks/base", "most specific first")
+    t.raw_eq(norm[1].checkout, "/t/android17/google/aosp")
+    t.raw_eq(norm[2].abs, "/t/android17/vendor/bundle")
+    t.raw_eq(norm[2].checkout, nil)
+    t.raw_eq(#warns, 1, "all invalid entries produce ONE warning")
+    t.truthy(warns[1]:find("invalid or missing", 1, true))
+    t.raw_eq(#cfg.aggregate_modules, 6, "normalization does not mutate the config")
+  end)
+
+  t.it("keeps configuration order for equal-length entries", function()
+    local cfg = config.merge({
+      aggregate_modules = { "/t/aaa", "/t/bbb", "/t/ccc" },
+    })
+    local norm = config.normalize_aggregate_modules(cfg, function(p)
+      return p
+    end)
+    t.same_list({ norm[1].abs, norm[2].abs, norm[3].abs }, { "/t/aaa", "/t/bbb", "/t/ccc" })
+  end)
+
+  t.it("resolves a relative checkout against the auto-detected root", function()
+    local cfg = config.merge({
+      _auto_root = "/auto/android17",
+      aggregate_modules = { { path = "vendor/bundle", checkout = "google/aosp" } },
+    })
+    local norm = config.normalize_aggregate_modules(cfg, function(p)
+      return p
+    end)
+    t.raw_eq(norm[1].abs, "/auto/android17/vendor/bundle")
+    t.raw_eq(norm[1].checkout, "/auto/android17/google/aosp")
+  end)
+
+  t.it("resolves fragment entries through seeds when android_root is a fragment", function()
+    local cfg = config.merge({
+      android_root = "google/aosp",
+      aggregate_modules = {
+        "vendor/bundle",
+        { path = "vendor/bundle/frameworks/base", checkout = "google/aosp" },
+      },
+    })
+    local known = {
+      ["/t/android17/google/aosp"] = true,
+      ["/t/android17/vendor/bundle"] = true,
+      ["/t/android17/vendor/bundle/frameworks/base"] = true,
+    }
+    local norm = config.normalize_aggregate_modules(cfg, {
+      canon = function(p)
+        return p
+      end,
+      is_dir = function(p)
+        return known[p] == true
+      end,
+      seeds = { "/t/android17/vendor/bundle/frameworks/base/java/A.java", "/t/android17" },
+    })
+    t.raw_eq(#norm, 2, "both relative entries resolve without an absolute android_root")
+    t.raw_eq(norm[1].abs, "/t/android17/vendor/bundle/frameworks/base", "most specific first")
+    t.raw_eq(norm[1].checkout, "/t/android17/google/aosp", "the checkout fragment resolves too")
+    t.raw_eq(norm[2].abs, "/t/android17/vendor/bundle")
+    t.raw_eq(norm[2].checkout, nil)
+  end)
+
+  t.it(
+    "a fragment anchor without seeds drops entries instead of inventing relative paths",
+    function()
+      local cfg = config.merge({
+        android_root = "google/aosp",
+        aggregate_modules = { "vendor/bundle" },
+      })
+      local warns = {}
+      local norm = config.normalize_aggregate_modules(cfg, {
+        is_dir = function()
+          return false
+        end,
+        warn = function(msg)
+          warns[#warns + 1] = msg
+        end,
+      })
+      t.same_list(norm, {})
+      t.raw_eq(#warns, 1)
+    end
+  )
+
+  t.it("tolerates a nil/empty option surface", function()
+    t.same_list(config.normalize_aggregate_modules(nil, nil), {})
+    t.same_list(config.normalize_aggregate_modules({ aggregate_modules = "bad" }, nil), {})
+  end)
+end)
+
 t.describe("effective_exclusions", function()
   t.it("defaults + user, deduped", function()
     local c = config.merge({ exclude = { jars = { "mine", "stubs" } } })

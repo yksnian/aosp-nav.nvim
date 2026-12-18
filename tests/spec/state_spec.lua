@@ -629,18 +629,18 @@ t.describe("state Store scope settings", function()
   t.it("composite pushed-set keys round-trip beside legacy v1 keys", function()
     local s = setup_store()
     local root = "/aosp"
-    local wide = "v2\0/aosp/vendor/lgsi\0/home/user/android17"
+    local wide = "v2\0/aosp/vendor/bundle\0/home/user/android17"
     local narrow = "v2\0/aosp\0/home/user/android17"
     s:update(root, function(st)
       st.sp_pushed = st.sp_pushed or {}
       -- a v1 record (plain client root) must stay untouched and unreadable
       st.sp_pushed["/home/user/android17"] = { "legacy/only/root" }
-      st.sp_pushed[wide] = { "lgsi/java", "vendor/link/src" }
+      st.sp_pushed[wide] = { "agg/java", "vendor/link/src" }
       st.sp_pushed[narrow] = { "frameworks/base/core/java" }
       return st
     end)
     local st = s:load(root)
-    t.same_list(st.sp_pushed[wide], { "lgsi/java", "vendor/link/src" })
+    t.same_list(st.sp_pushed[wide], { "agg/java", "vendor/link/src" })
     t.same_list(st.sp_pushed[narrow], { "frameworks/base/core/java" })
     t.same_list(st.sp_pushed["/home/user/android17"], { "legacy/only/root" })
 
@@ -650,14 +650,14 @@ t.describe("state Store scope settings", function()
       return next_st
     end)
     st = s:load(root)
-    t.same_list(st.sp_pushed[wide], { "lgsi/java", "vendor/link/src" })
+    t.same_list(st.sp_pushed[wide], { "agg/java", "vendor/link/src" })
     t.same_list(st.sp_pushed[narrow], { "packages/modules/Conn/framework/java" })
     t.same_list(st.sp_pushed["/home/user/android17"], { "legacy/only/root" })
-    t.raw_eq(st.sp_pushed["v2\0/aosp/vendor/lgsi\0/home/user/other"], nil)
+    t.raw_eq(st.sp_pushed["v2\0/aosp/vendor/bundle\0/home/user/other"], nil)
     os.execute("rm -rf '" .. tmp .. "'")
   end)
 
-  t.it("v2 fragment records round-trip jars and absolute source roots", function()
+  t.it("v4 fragment records round-trip jars and absolute source roots", function()
     local s = setup_store()
     local root, scope = "/aosp", "v2"
     s:write_settings(root, {
@@ -668,7 +668,7 @@ t.describe("state Store scope settings", function()
       sp = { "/aosp/frameworks/base/core/java", "/aosp/libcore/ojluni/src/main/java" },
     }, scope)
     local c = s:read_settings(root, scope)
-    t.raw_eq(c.version, 2, "the store stamps the fragment version centrally")
+    t.raw_eq(c.version, 4, "the store stamps the fragment version centrally")
     t.raw_eq(c.key, "base")
     t.raw_eq(c.scope, scope)
     t.same_list(c.jars, { "/aosp/out/framework.jar", "/aosp/out/core-oj.jar" })
@@ -679,12 +679,12 @@ t.describe("state Store scope settings", function()
     os.execute("rm -rf '" .. tmp .. "'")
   end)
 
-  t.it("cached_start_settings rejects v1 fragments and accepts v2", function()
+  t.it("cached_start_settings rejects v1 fragments and accepts v3", function()
     local s = setup_store()
     local session = require("aosp-nav.session")
     session.init({ store = s })
     local root, scope, base = "/aosp", "v1-vs-v2", "base-key"
-    -- A pre-v2 record written verbatim (no version, no jars/sp).
+    -- A pre-v3 record written verbatim (no version, no jars/sp).
     require("aosp-nav.state")._write_json_file(s:settings_file(root, scope), {
       key = base,
       scope = scope,
@@ -701,7 +701,7 @@ t.describe("state Store scope settings", function()
       sp = { "/aosp/core/java" },
     }, scope)
     local c = session._cached_start_settings(root, base, scope)
-    t.truthy(c ~= nil, "v2 is a hit")
+    t.truthy(c ~= nil, "v3 is a hit")
     t.same_list(c.jars, { "/aosp/out/framework.jar" })
     t.same_list(c.sp, { "/aosp/core/java" })
     os.execute("rm -rf '" .. tmp .. "'")
@@ -725,7 +725,7 @@ t.describe("state Store scope settings", function()
       starved = 2,
     })
     local c = s:read_settings(root, scope)
-    t.raw_eq(c.version, 2)
+    t.raw_eq(c.version, 4)
     t.raw_eq(c.pmode, "closure", "the jar-plan mode survives the save/read round-trip")
     t.raw_eq(c.skipped_outside, 4)
     t.raw_eq(c.dropped, 7)
@@ -738,7 +738,7 @@ t.describe("state Store scope settings", function()
 
   t.it("java-roots disk cache round-trips and invalidates on stamp change", function()
     local s = setup_store()
-    local root, target = "/aosp", "/tree/vendor/lgsi"
+    local root, target = "/aosp", "/tree/vendor/bundle"
     t.raw_eq(s:read_java_roots(root, target, 1000), nil)
     local roots = { target .. "/frameworks/base/java", target .. "/build/core/java" }
     t.raw_eq(s:write_java_roots(root, target, 1000, roots), true)
