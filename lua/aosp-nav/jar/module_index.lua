@@ -330,6 +330,108 @@ function M.roots_for_path(index, module_path)
   return result
 end
 
+---Module dirs of the build index that own `file`, longest (most specific)
+---first. A soong index may record the module under a symlinked path while
+---Neovim reports the real path (or vice versa), so both the lexical path
+---and its canonical form are matched against by_path tails. Pure Lua; no
+---filesystem walk and no transitive closure — the caller decides which
+---roots of these dirs to inject.
+---@param index table build index from M.build_index / M.load_index
+---@param root string AOSP root
+---@param file string|nil absolute file path
+---@param io_ table|nil optional { realpath = fn }
+---@return table list of AOSP-relative module dirs
+function M.module_dirs_for_file(index, root, file, io_)
+  if index == nil or type(file) ~= "string" or file == "" then
+    return {}
+  end
+  local root_norm = pathutil.normalize(root or "")
+  local forms = { pathutil.normalize(file) }
+  if io_ ~= nil and type(io_.realpath) == "function" then
+    local ok, real = pcall(io_.realpath, file)
+    if ok and type(real) == "string" and real ~= "" then
+      forms[#forms + 1] = pathutil.normalize(real)
+    end
+  end
+  local out = {}
+  -- Cheap path: the file is inside the checkout, so walk its ancestors.
+  for _, form in ipairs(forms) do
+    if pathutil.relative(root_norm, form) ~= nil then
+      local dir = pathutil.parent(form)
+      while dir ~= "/" and dir ~= "." do
+        local cand = pathutil.relative(root_norm, dir)
+        if cand == "" then
+          break
+        end
+        if cand ~= nil and index.by_path[cand] ~= nil then
+          out[1] = cand
+          break
+        end
+        dir = pathutil.parent(dir)
+      end
+      if #out > 0 then
+        break
+      end
+    end
+  end
+  -- Alias path: a parallel checkout / vendor bundle file may be outside the
+  -- checkout lexically but still belong to an index dir recorded under the
+  -- same path tail. The inside-root ancestor above can be a wrapper module
+  -- with no srcs of its own, so ALWAYS merge the tail match too. Matching is
+  -- on segment boundaries, never on a bare substring.
+  local best = nil
+  for _, dir_rel in ipairs(index.by_path_order or {}) do
+    if best == nil or #dir_rel > #best then
+      for _, form in ipairs(forms) do
+        if
+          form:find("/" .. dir_rel .. "/", 1, true)
+          or form:sub(-#dir_rel - 1) == "/" .. dir_rel
+        then
+          best = dir_rel
+          break
+        end
+      end
+    end
+  end
+  if best ~= nil and best ~= out[1] then
+    if out[1] == nil or #best > #out[1] then
+      table.insert(out, 1, best)
+    else
+      out[#out + 1] = best
+    end
+  end
+  return out
+end
+
+---Source roots declared by the module(s) that own `file` (AOSP-relative,
+---sorted, deduped). Deliberately OWN srcs only: a dependency's sources stay
+---on the jar side of the plan, while the edited module must always have a
+---source root so jdt.ls derives the right package and gd lands in .java.
+---@param index table build index
+---@param root string AOSP root
+---@param file string|nil absolute file path
+---@param io_ table|nil optional { realpath = fn }
+---@return table list of AOSP-relative roots
+function M.own_roots_for_file(index, root, file, io_)
+  local out, seen = {}, {}
+  for _, dir in ipairs(M.module_dirs_for_file(index, root, file, io_)) do
+    for _, name in ipairs(index.by_path[dir] or {}) do
+      local e = index.by_name[name]
+      if e ~= nil then
+        local set = e.roots or M.derive_roots_from_srcs(e.srcs)
+        for r in pairs(set) do
+          if not seen[r] then
+            seen[r] = true
+            out[#out + 1] = r
+          end
+        end
+      end
+    end
+  end
+  table.sort(out)
+  return out
+end
+
 ---Union of first-party roots of the selected module dirs (AOSP-relative,
 ---sorted). Unknown module dirs are logged, not fatal.
 function M.selected_first_party_roots(index, modules, log)

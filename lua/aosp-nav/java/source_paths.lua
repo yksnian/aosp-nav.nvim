@@ -15,6 +15,7 @@
 local pathutil = require("aosp-nav.util.path")
 local mi = require("aosp-nav.jar.module_index")
 local srp = require("aosp-nav.java.source_roots_plan")
+local agg_roots = require("aosp-nav.java.aggregate_roots")
 
 local M = {}
 
@@ -201,6 +202,34 @@ function M.collect_desired(cfg, root, folder, explicit_modules, io_, load_index,
     end
   end
 
+  -- The edited file's OWN module always contributes a source root. Auto
+  -- selection is scoped to the window folder and its dependency closure, so
+  -- it can legitimately pick only modules whose roots live elsewhere (jars).
+  -- The one module that must never be jar-only is the one being edited:
+  -- without a source root jdt.ls treats the file as an invisible-project
+  -- resource, derives an empty package and gd finds nothing. The soong
+  -- index records paths in its own coordinate system (a symlinked module may
+  -- appear under its real path); canonical_rel below rebases it to the client
+  -- root, so the alias difference does not drop the root.
+  if not no_index and current_file then
+    local active = {}
+    local index = load_index()
+    if index then
+      active = mi.own_roots_for_file(index, root, current_file, io_)
+    end
+    if #active == 0 then
+      -- Generated-only modules have no .java srcs in the index; the build
+      -- file is still a reliable boundary for the file being edited.
+      local derived = derive_root_from(current_file, root, io_)
+      if derived ~= nil then
+        active[1] = derived
+      end
+    end
+    for _, p in ipairs(active) do
+      entries[#entries + 1] = p
+    end
+  end
+
   -- No build index (source-only): without derivation the fragment is empty
   -- and gd cannot even jump inside the module the user is editing. Derive a
   -- handful of source roots from the active file / window scope. Existing
@@ -227,8 +256,12 @@ function M.collect_desired(cfg, root, folder, explicit_modules, io_, load_index,
       abs_paths[#abs_paths + 1] = p
     end
     -- jdt.ls (InvisibleProjectImporter.getSourcePaths) rejects absolute
-    -- entries, so the settings fragment carries workspace-relative paths
-    local rel = pathutil.relative(folder, p)
+    -- entries, so the settings fragment carries workspace-relative paths.
+    -- Both sides may be aliases of the same directory: canonical_rel tries
+    -- the lexical form first and then the canonical one, so an index root
+    -- under a symlink still lands in the fragment instead of being counted
+    -- as outside.
+    local rel = agg_roots.canonical_rel(p, folder, io_)
     if rel == nil then
       skipped_outside = skipped_outside + 1
       if log then

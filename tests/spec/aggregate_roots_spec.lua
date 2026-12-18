@@ -275,4 +275,25 @@ t.describe("aggregate_roots: canonical_rel", function()
     }
     t.raw_eq(agg.canonical_rel("/outside/other/java", TARGET, io_), nil)
   end)
+
+  t.it("canonicalizes BOTH sides when the base is the alias and the root is real", function()
+    local alias = "/aosp/packages/modules/X"
+    local real = "/aosp/vendor/bundle/packages/modules/X"
+    local io_ = {
+      realpath = function(p)
+        if p == alias then
+          return real
+        end
+        if p:find(alias .. "/", 1, true) == 1 then
+          return real .. p:sub(#alias + 1)
+        end
+        return p
+      end,
+    }
+    t.raw_eq(
+      agg.canonical_rel(real .. "/service/java", alias, io_),
+      "service/java",
+      "the index root under the real path is injectable into the aliased client root"
+    )
+  end)
 end)

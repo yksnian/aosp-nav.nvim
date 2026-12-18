@@ -188,9 +188,13 @@ end
 
 ---Resolve an absolute source root to a path relative to `base`,
 ---canonicalized the same way Neovim canonicalizes buffer names. The
----canonical form wins when it still maps inside `base`; otherwise the
----original (alias) form is kept when injectable. Returns nil only when
----neither form is inside `base`. Real directories are unchanged by realpath.
+---lexical form is tried first, then the canonical ROOT against the lexical
+---base, then both sides canonicalized: a build index may record a symlinked
+---module under its real path while the jdt.ls client root keeps the alias
+---(or the other way round). The original (alias) form is kept when the
+---canonical form escapes. Returns nil only when neither form is inside
+---`base`. Real directories are unchanged by realpath, and a failing stat
+---never turns into an error.
 ---@param abs string absolute source root
 ---@param base string absolute base (client root / module root)
 ---@param io_ table|nil optional injected io; uses io_.realpath when present
@@ -200,10 +204,24 @@ function M.canonical_rel(abs, base, io_)
   base = pathutil.normalize(base)
   local rel = pathutil.relative(base, abs)
   local canon = io_ and io_.realpath or nil
-  if canon then
-    local real_rel = pathutil.relative(base, canon(abs))
+  if type(canon) ~= "function" then
+    return rel
+  end
+  local ok_abs, real_abs = pcall(canon, abs)
+  if ok_abs and type(real_abs) == "string" and real_abs ~= "" then
+    real_abs = pathutil.normalize(real_abs)
+    local real_rel = pathutil.relative(base, real_abs)
     if real_rel ~= nil then
-      rel = real_rel
+      return real_rel
+    end
+    local ok_base, real_base = pcall(canon, base)
+    if ok_base and type(real_base) == "string" and real_base ~= "" then
+      local both_rel = pathutil.relative(pathutil.normalize(real_base), real_abs)
+      -- A degenerate realpath (a fake, or a broken symlink chain) can map
+      -- both sides to one directory; that is not evidence of containment.
+      if both_rel ~= nil and both_rel ~= "" then
+        return both_rel
+      end
     end
   end
   return rel
