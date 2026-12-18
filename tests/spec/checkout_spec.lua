@@ -1,0 +1,226 @@
+-- checkout_spec: anchor resolution for documents that live OUTSIDE the built
+-- checkout (canonicalized symlink aliases) under a shared coarse .repo root.
+local t = require("t")
+local pathutil = require("aosp-nav.util.path")
+local ar = require("aosp-nav.android_root")
+local checkout = require("aosp-nav.java.checkout")
+
+local ROOT = "/home/user/project/android17"
+local AOSP = ROOT .. "/google/aosp"
+local AGG = ROOT .. "/vendor/bundle"
+local SIBLING = ROOT .. "/other/sibling"
+local DOC = AGG .. "/frameworks/base/core/java/android/app/FakeActivity.java"
+
+---Fake tree for android_root's injected io (is_dir/is_file/list_dir/is_symlink).
+---`built` lists the checkouts carrying out/soong/.intermediates.
+local function fake_io(built)
+  built = built or { AOSP }
+  local dirs, files, entries, symlinks, built_set = {}, {}, {}, {}, {}
+  for _, b in ipairs(built) do
+    built_set[pathutil.normalize(b)] = true
+  end
+
+  local function dir(p)
+    p = pathutil.normalize(p)
+    dirs[p] = true
+  end
+  local function with_children(p, names)
+    p = pathutil.normalize(p)
+    dir(p)
+    entries[p] = names
+  end
+
+  dirs[pathutil.join(ROOT, ".repo")] = true
+  with_children(ROOT, { "google", "vendor", "other", ".repo", "out" })
+  with_children(pathutil.join(ROOT, "google"), { "aosp" })
+  with_children(pathutil.join(ROOT, "vendor"), { "agg" })
+  with_children(pathutil.join(ROOT, "other"), { "sibling" })
+  with_children(AOSP, { "out", "frameworks" })
+  with_children(SIBLING, { "out" })
+  with_children(AGG, { "frameworks" })
+  dir(pathutil.join(AGG, "frameworks/base/core/java/android/app"))
+  files[DOC] = true
+  for _, b in ipairs(built) do
+    dir(pathutil.join(b, "out/soong/.intermediates"))
+  end
+
+  local io_ = {
+    is_dir = function(p)
+      return dirs[pathutil.normalize(p)] == true
+    end,
+    is_file = function(p)
+      return files[pathutil.normalize(p)] == true
+    end,
+    list_dir = function(p)
+      return entries[pathutil.normalize(p)]
+    end,
+    is_symlink = function(p)
+      return symlinks[pathutil.normalize(p)] == true
+    end,
+    built_set = built_set,
+    add_built = function(p)
+      dir(pathutil.join(p, "out/soong/.intermediates"))
+    end,
+  }
+  return io_
+end
+
+local function reset()
+  ar._reset_memo()
+  checkout._reset_memo()
+end
+
+t.describe("checkout.resolve_anchor", function()
+  t.it("resolves an agg document to the google/aosp checkout", function()
+    reset()
+    local io_ = fake_io({ AOSP })
+    -- ar.detect_aosp_root() only sees the coarse .repo ancestor: the answer
+    -- has to come from the bounded built-subtree enumeration.
+    t.raw_eq(ar.detect_aosp_root(DOC, io_.is_dir, io_.is_file), ROOT)
+    t.raw_eq(ar.is_built(ROOT, io_.is_dir, io_.is_file), false)
+    local got = checkout.resolve_anchor(DOC, nil, {}, io_)
+    t.raw_eq(got, AOSP)
+    t.raw_eq(checkout._memo()[ROOT], AOSP, "a positive answer is memoized by coarse root")
+  end)
+
+  t.it("an explicit android_root wins over detection", function()
+    reset()
+    local io_ = fake_io({ AOSP })
+    t.raw_eq(checkout.resolve_anchor(DOC, AOSP, { android_root = SIBLING .. "/" }, io_), SIBLING)
+    t.raw_eq(checkout._memo()[ROOT], nil, "the explicit path takes no detection memo")
+  end)
+
+  t.it("a relative android_root fragment names the checkout without an absolute path", function()
+    reset()
+    local io_ = fake_io({ AOSP, SIBLING })
+    local warns = {}
+    local ctx = {
+      warn = function(msg)
+        warns[#warns + 1] = msg
+      end,
+    }
+    t.raw_eq(checkout.resolve_anchor(DOC, nil, { android_root = "google/aosp" }, io_, ctx), AOSP)
+    t.raw_eq(
+      checkout.resolve_anchor(DOC, nil, { android_root = "other/sibling" }, io_, ctx),
+      SIBLING
+    )
+    t.raw_eq(#warns, 0, "a named checkout is never reported as ambiguous")
+  end)
+
+  t.it("a fragment also picks among built_subtrees when the ancestor chain cannot", function()
+    reset()
+    local io_ = fake_io({ AOSP, SIBLING })
+    local warns = {}
+    local real_resolve, real_subtrees = ar.resolve_root, ar.built_subtrees
+    ar.resolve_root = function()
+      return "/"
+    end
+    ar.built_subtrees = function()
+      return { AOSP, SIBLING }
+    end
+    local got = checkout.resolve_anchor(DOC, nil, { android_root = "google/aosp" }, io_, {
+      warn = function(msg)
+        warns[#warns + 1] = msg
+      end,
+    })
+    ar.resolve_root = real_resolve
+    ar.built_subtrees = real_subtrees
+    t.raw_eq(got, AOSP, "the fragment tail selects the checkout by name")
+    t.raw_eq(#warns, 0, "no ambiguity warning once the fragment matched")
+  end)
+
+  t.it("a built resolve_root result short-circuits the subtree walk", function()
+    reset()
+    local io_ = fake_io({ AOSP })
+    local called = 0
+    local real = ar.built_subtrees
+    ar.built_subtrees = function()
+      called = called + 1
+      error("built_subtrees must not run for a built root")
+    end
+    local ok, got = pcall(checkout.resolve_anchor, DOC, AOSP, {}, io_)
+    ar.built_subtrees = real
+    t.truthy(ok, "resolve_anchor completes: " .. tostring(got))
+    t.raw_eq(got, AOSP)
+    t.raw_eq(called, 0)
+  end)
+
+  t.it("several parallel checkouts are disambiguated deterministically", function()
+    reset()
+    local io_ = fake_io({ AOSP, SIBLING })
+    local real_resolve, real_subtrees = ar.resolve_root, ar.built_subtrees
+    local warns = {}
+    ar.resolve_root = function()
+      return ROOT
+    end
+    ar.built_subtrees = function()
+      return { AOSP, SIBLING }
+    end
+    local ctx = {
+      warn = function(msg)
+        warns[#warns + 1] = msg
+      end,
+    }
+    -- cwd inside a candidate is the tie-breaker; without one the first
+    -- (sorted) candidate wins. Both calls warn at most ONCE for the root.
+    local in_sibling = checkout.resolve_anchor(DOC, pathutil.join(SIBLING, "src"), {}, io_, ctx)
+    local no_cwd = checkout.resolve_anchor(DOC, nil, {}, io_, ctx)
+    ar.resolve_root = real_resolve
+    ar.built_subtrees = real_subtrees
+    t.raw_eq(in_sibling, SIBLING, "cwd inside a parallel checkout selects it")
+    t.raw_eq(no_cwd, SIBLING, "the memoized positive answer is stable")
+    t.raw_eq(#warns, 1, "the ambiguity is reported once")
+    t.truthy(warns[1]:find("android_root", 1, true), "the warning points at android_root")
+  end)
+
+  t.it("without a cwd hint the first sorted candidate wins", function()
+    reset()
+    local io_ = fake_io({ AOSP })
+    local warns = {}
+    local real_resolve, real_subtrees = ar.resolve_root, ar.built_subtrees
+    ar.resolve_root = function()
+      return ROOT
+    end
+    ar.built_subtrees = function()
+      return { AOSP, SIBLING }
+    end
+    local got = checkout.resolve_anchor(DOC, nil, {}, io_, {
+      warn = function(msg)
+        warns[#warns + 1] = msg
+      end,
+    })
+    ar.resolve_root = real_resolve
+    ar.built_subtrees = real_subtrees
+    t.raw_eq(got, AOSP)
+    t.raw_eq(#warns, 1)
+  end)
+
+  t.it("negative answers are not memoized", function()
+    reset()
+    local io_ = fake_io({})
+    t.raw_eq(checkout.resolve_anchor(DOC, nil, {}, io_), nil)
+    t.raw_eq(checkout._memo()[ROOT], nil, "no memo for a miss")
+    -- The tree gains a built checkout later in the same process.
+    io_.add_built(AOSP)
+    reset()
+    local got = checkout.resolve_anchor(DOC, nil, {}, io_)
+    t.raw_eq(got, AOSP, "a later build is picked up on retry")
+    t.raw_eq(checkout._memo()[ROOT], AOSP)
+  end)
+
+  t.it("a warm coarse memo avoids the subtree walk", function()
+    reset()
+    local io_ = fake_io({ AOSP })
+    t.raw_eq(checkout.resolve_anchor(DOC, nil, {}, io_), AOSP)
+    local real = ar.built_subtrees
+    local called = 0
+    ar.built_subtrees = function()
+      called = called + 1
+      return {}
+    end
+    local got = checkout.resolve_anchor(DOC, nil, {}, io_)
+    ar.built_subtrees = real
+    t.raw_eq(got, AOSP)
+    t.raw_eq(called, 0)
+  end)
+end)

@@ -154,6 +154,15 @@ function M.collect(D)
     root_source = "last session"
   end
   local sess = root and S.sessions[pathutil.normalize(root)]
+  if sess == nil and root ~= nil then
+    -- Sessions are keyed by module_root; the panel's `root` is the checkout.
+    for _, candidate in pairs(S.sessions) do
+      if pathutil.normalize(candidate.checkout or "") == pathutil.normalize(root) then
+        sess = candidate
+        break
+      end
+    end
+  end
   local phase_label = "no session yet"
   if sess then
     phase_label = sess.phase == "source-only" and "source-only (no build outputs)" or sess.phase

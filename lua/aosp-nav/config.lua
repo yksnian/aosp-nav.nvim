@@ -5,18 +5,23 @@
 -- prebuilt clangd, ktlsp bootstrap, process cleanup, restart debounce).
 -- What remains is the set of facts the plugin cannot know:
 --
---   enabled        master switch
---   android_root   escape hatch for checkouts whose markers are unusual
---   scope          "auto" (default) | "tree" — force the whole-tree window scope
---   exclude        { jars, paths, globs } — user-private stubs/patterns
---   source_roots   hand-written roots outside the build index
---   kotlin.enabled Kotlin support (fwcd/ktlsp classpath channel)
---   cpp.enabled    clangd/CDB integration
---   log_level      "debug"|"info"|"warn"|"error"
+--   enabled           master switch
+--   android_root      checkout anchor: absolute path OR path fragment
+--                     (e.g. "google/aosp", matched on path tails) for
+--                     parallel-checkout layouts; nil = auto-detect
+--   scope             compat window scope ("auto" defaults / "tree" forces
+--                     the checkout top for in-checkout files)
+--   aggregate_modules dirs that hold several .git repos but are ONE module
+--   exclude           { jars, paths, globs } — user-private stubs/patterns
+--   source_roots      hand-written roots outside the build index
+--   kotlin.enabled    Kotlin support (fwcd/ktlsp classpath channel)
+--   cpp.enabled       clangd/CDB integration
+--   log_level         "debug"|"info"|"warn"|"error"
 --
 -- The picker selection is STATE (state-<hash>.json), not configuration.
 
 local defaults_mod = require("aosp-nav.defaults")
+local pathutil = require("aosp-nav.util.path")
 
 local M = {}
 
@@ -45,13 +50,25 @@ M.DEFAULT_ROOT_MODULES = { "frameworks/base/core/java", "frameworks/base/service
 
 M.defaults = {
   enabled = true,
-  ---Explicit AOSP root; auto-detected per opened file when nil.
+  ---Checkout ANCHOR for jars/index/cache — NOT the jdt.ls root_dir. Either an
+  ---absolute path or a relative path fragment such as "google/aosp": the
+  ---fragment is matched against the document, cwd and built-subtree tails, so
+  ---the same config works on another PC with a different checkout prefix.
+  ---Auto-detected from the opened file when nil.
   android_root = nil,
-  ---Window scope: "auto" derives it from cwd + the active file (see scope.lua);
-  ---"tree" pins it to the AOSP checkout top regardless of cwd — useful when
-  ---nvim starts in a subtree (e.g. frameworks/base) but you want whole-tree
-  ---jar navigation (mainline modules such as Wifi) without a :cd + restart.
+  ---Compatibility key for the jdt.ls root. "auto" keeps the two defaults:
+  ---opened from the checkout top -> that checkout is the root; otherwise the
+  ---nearest `.git` project of the canonical document path. "tree" forces the
+  ---checkout top for in-checkout documents regardless of cwd.
   scope = "auto",
+  ---Directories that must be treated as ONE module even though they contain
+  ---several independent .git repositories (e.g. vendor/bundle). Default {} =
+  ---strict nearest-.git-project roots; nothing is ever lifted to a shared
+  ---ancestor. Entries are either a directory string or
+  ---{ path = "...", checkout = "..." }. Relative paths (including checkout)
+  ---are path fragments resolved against the detected tree, canonicalized at
+  ---setup time by normalize_aggregate_modules().
+  aggregate_modules = {},
   ---User exclusion lists. Always appended to the built-in defaults (the
   ---defaults cover the AOSP stubs that must stay out of the classpath).
   exclude = {
@@ -128,6 +145,145 @@ end
 
 function M.has_user_exclusions(ex)
   return #(ex.jars or {}) > 0 or #(ex.paths or {}) > 0 or #(ex.globs or {}) > 0
+end
+
+---Normalize `cfg.aggregate_modules` into a deterministic list of
+---`{ abs = <canonical dir>, checkout = <canonical checkout|nil> }`.
+---
+---`canon` is injectable so this stays plain-Lua testable: either a
+---`function(path) -> canonical absolute path|nil` (nil = does not exist) or a
+---table `{ canon = fn, is_dir = fn, warn = fn, seeds = {...} }`. Relative
+---entries are resolved against `cfg.android_root` (or the auto-detected root
+---carried in `cfg._auto_root`). When `android_root` itself is a relative
+---FRAGMENT (e.g. "google/aosp"), no absolute base exists: `seeds` (document,
+---cwd, coarse root) let `pathutil.match_fragment` name the directory instead,
+---so neither the anchor nor the aggregate entries need a machine-specific
+---absolute path. An entry whose `checkout` cannot be resolved is dropped.
+---
+---Duplicates are collapsed by their canonical directory. The result is sorted
+---by path length DESCENDING (longest / most specific first), ties keeping
+---configuration order. Invalid or nonexistent entries are dropped after ONE
+---aggregate warning instead of one warning per entry.
+---@param cfg table|nil merged config
+---@param canon function|table|nil canonicalizer / io hooks
+---@return table normalized entries
+function M.normalize_aggregate_modules(cfg, canon)
+  local canon_fn, is_dir, warn, seeds = nil, nil, nil, nil
+  if type(canon) == "function" then
+    canon_fn = canon
+  elseif type(canon) == "table" then
+    canon_fn = canon.canon or canon.realpath
+    is_dir = canon.is_dir
+    warn = canon.warn
+    seeds = canon.seeds
+  end
+  cfg = cfg or {}
+  local entries = cfg.aggregate_modules
+  local out = {}
+  if type(entries) ~= "table" then
+    return out
+  end
+  local explicit = type(cfg.android_root) == "string"
+      and cfg.android_root ~= ""
+      and pathutil.normalize(cfg.android_root)
+    or nil
+  -- An absolute anchor is the ordinary base; a FRAGMENT anchor is not a path
+  -- to join against, so the entries must be found through `seeds` instead.
+  local fragment_base = explicit ~= nil and not pathutil.is_absolute(explicit)
+  local base = "/"
+  if explicit ~= nil and not fragment_base then
+    base = explicit
+  elseif fragment_base then
+    base = "/"
+  elseif type(cfg._auto_root) == "string" and cfg._auto_root ~= "" then
+    base = pathutil.normalize(cfg._auto_root)
+  end
+
+  ---Resolve one configured path to a canonical absolute directory.
+  local function canonical(p)
+    local abs = nil
+    if fragment_base and not pathutil.is_absolute(p) then
+      abs = pathutil.match_fragment(p, seeds, { is_dir = is_dir })
+    else
+      abs = pathutil.resolve(base, p)
+    end
+    if abs == nil then
+      return nil
+    end
+    if canon_fn ~= nil then
+      local ok, resolved = pcall(canon_fn, abs)
+      if not ok or type(resolved) ~= "string" or resolved == "" then
+        return nil
+      end
+      abs = pathutil.normalize(resolved)
+    end
+    if not pathutil.is_absolute(abs) then
+      return nil
+    end
+    if type(is_dir) == "function" then
+      local ok, yes = pcall(is_dir, abs)
+      if not ok or yes ~= true then
+        return nil
+      end
+    end
+    return abs
+  end
+
+  local seen, bad, first_bad = {}, 0, nil
+  for order, entry in ipairs(entries) do
+    local raw, raw_checkout = nil, nil
+    if type(entry) == "string" then
+      raw = entry
+    elseif type(entry) == "table" then
+      raw, raw_checkout = entry.path, entry.checkout
+    end
+    local abs = type(raw) == "string" and raw ~= "" and canonical(raw) or nil
+    local checkout = nil
+    if abs ~= nil and raw_checkout ~= nil then
+      checkout = type(raw_checkout) == "string" and raw_checkout ~= "" and canonical(raw_checkout)
+        or nil
+      if checkout == nil then
+        abs = nil
+      end
+    end
+    if abs == nil then
+      bad = bad + 1
+      first_bad = first_bad or tostring(raw)
+    elseif not seen[abs] then
+      seen[abs] = true
+      out[#out + 1] = { abs = abs, checkout = checkout, _order = order }
+    end
+  end
+
+  if bad > 0 then
+    local msg = string.format(
+      "[aosp-nav] aggregate_modules: %d invalid or missing entr%s dropped (first: %s)",
+      bad,
+      bad == 1 and "y" or "ies",
+      tostring(first_bad)
+    )
+    if type(warn) == "function" then
+      pcall(warn, msg)
+    else
+      pcall(function()
+        local ok, log = pcall(require, "aosp-nav.log")
+        if ok and type(log.warn) == "function" then
+          log.warn(msg)
+        end
+      end)
+    end
+  end
+
+  table.sort(out, function(a, b)
+    if #a.abs ~= #b.abs then
+      return #a.abs > #b.abs
+    end
+    return a._order < b._order
+  end)
+  for _, e in ipairs(out) do
+    e._order = nil
+  end
+  return out
 end
 
 ---Effective exclusion lists: built-in defaults + user entries (dedup).

@@ -10,7 +10,7 @@ local walk = require("aosp-nav.infra.walk")
 local mi = require("aosp-nav.jar.module_index")
 local jp = require("aosp-nav.jar.jar_plan")
 local sp_mod = require("aosp-nav.java.source_paths")
-local wr = require("aosp-nav.java.workspace_root")
+local agg_roots = require("aosp-nav.java.aggregate_roots")
 local ic = require("aosp-nav.jar.index_cache")
 local cfg_mod = require("aosp-nav.config")
 local defaults = require("aosp-nav.defaults")
@@ -59,7 +59,7 @@ local function run_scan(fragment, fn, extras)
     workspace_folders = function()
       return { ROOT }
     end,
-    workspace_root_for = function()
+    module_root_for = function()
       return ROOT
     end,
     schedule = function(cb)
@@ -70,7 +70,7 @@ local function run_scan(fragment, fn, extras)
   local inputs = session._settings_inputs(ROOT)
   if fragment ~= nil then
     fragment_record = {
-      version = 2,
+      version = 4,
       key = inputs.base,
       scope = inputs.scope,
       settings = fragment,
@@ -103,7 +103,7 @@ local function run_scan(fragment, fn, extras)
     decode = ic.decode,
     compute = jp.compute_injected_jars,
     collect = sp_mod.collect_desired,
-    linked = wr.linked_source_paths,
+    linked = agg_roots.java_roots_under,
   }
   fs.stat = function()
     return nil
@@ -154,7 +154,7 @@ local function run_scan(fragment, fn, extras)
       skipped_outside = 0,
     }
   end
-  wr.linked_source_paths = function()
+  agg_roots.java_roots_under = function()
     calls.linked = calls.linked + 1
     return {}
   end
@@ -167,7 +167,7 @@ local function run_scan(fragment, fn, extras)
   mi.load_index, ic.decode = real.load_index, real.decode
   jp.compute_injected_jars = real.compute
   sp_mod.collect_desired = real.collect
-  wr.linked_source_paths = real.linked
+  agg_roots.java_roots_under = real.linked
   t.truthy(ok, "scan completes: " .. tostring(err))
   fn(session._state().sessions[ROOT], calls)
 end

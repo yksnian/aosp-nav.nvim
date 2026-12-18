@@ -90,9 +90,24 @@ local function cmd_rescan(opts)
   -- ! = "apply the start-time settings too": restart jdt.ls first so the
   -- fresh scan is what the server picks up on (was :AospRestartJdtls).
   if opts and opts.bang and root then
-    require("aosp-nav.java.jdtls_channel").restart(root)
+    local jdtls_root = root
+    if D.effective_folder then
+      local ok, folder = pcall(D.effective_folder, root)
+      if ok and type(folder) == "string" and folder ~= "" then
+        jdtls_root = folder
+      end
+    end
+    require("aosp-nav.java.jdtls_channel").restart(jdtls_root)
   end
-  session.rescan(root, function(summary)
+  -- Sessions are keyed by module_root; `root` here is the checkout anchor.
+  local session_root = root
+  if D.effective_folder then
+    local ok, folder = pcall(D.effective_folder, root)
+    if ok and type(folder) == "string" and folder ~= "" then
+      session_root = folder
+    end
+  end
+  session.rescan(session_root, function(summary)
     D.notify(summary)
   end)
   -- rescan = "trust the disk now": force a fresh guard walk too

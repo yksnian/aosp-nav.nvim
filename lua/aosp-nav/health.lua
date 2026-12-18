@@ -132,6 +132,15 @@ function M.check()
   local session = require("aosp-nav.session")
   local S = session._state()
   local sess = S.sessions[pathutil.normalize(root)]
+  if sess == nil then
+    -- Sessions are keyed by module_root; checkhealth detects the checkout.
+    for _, candidate in pairs(S.sessions) do
+      if pathutil.normalize(candidate.checkout or "") == pathutil.normalize(root) then
+        sess = candidate
+        break
+      end
+    end
+  end
   if sess then
     if sess.phase == "ready" then
       ok(string.format("session ready: %d jars injected (%s)", #sess.jars, sess.plan.mode))

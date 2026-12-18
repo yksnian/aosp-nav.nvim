@@ -42,7 +42,7 @@ local selector = require("aosp-nav.core.selector")
 local jar_plan = require("aosp-nav.jar.jar_plan")
 local mi = require("aosp-nav.jar.module_index")
 local source_paths = require("aosp-nav.java.source_paths")
-local workspace_root = require("aosp-nav.java.workspace_root")
+local agg_roots = require("aosp-nav.java.aggregate_roots")
 local module_selection = require("aosp-nav.java.module_selection")
 local jdtls_channel = require("aosp-nav.java.jdtls_channel")
 local client_gate = require("aosp-nav.java.client_gate")
@@ -52,7 +52,7 @@ local guard = require("aosp-nav.java.eclipse_guard")
 local M = {}
 
 M.MAX_CONCURRENT_SCANS = 2
-M.VERSION = "2.0.0"
+M.VERSION = "3.0.0"
 M.DEFAULT_ROOT_MODULES = config_mod.DEFAULT_ROOT_MODULES
 
 local S = {
@@ -108,6 +108,37 @@ end
 
 function M._state()
   return S
+end
+
+---Normalize the two-level API to (checkout, module_root). Legacy one-argument
+---callers are treated as checkout-keyed with their effective folder as the
+---module root; production always passes both explicitly.
+---@param checkout string
+---@param module_root string|nil
+---@return string checkout, string module_root
+local function pair(checkout, module_root)
+  checkout = pathutil.normalize(checkout)
+  if module_root ~= nil and module_root ~= "" then
+    return checkout, pathutil.normalize(module_root)
+  end
+  local sess = S.sessions[checkout]
+  if sess and sess.module_root then
+    return sess.checkout or checkout, pathutil.normalize(sess.module_root)
+  end
+  local resolved = nil
+  if S.deps and S.deps.module_root_for then
+    local ok, got = pcall(S.deps.module_root_for, checkout)
+    if ok and got and got ~= "" then
+      resolved = got
+    end
+  end
+  if resolved == nil and S.deps and S.deps.effective_folder then
+    local ok, got = pcall(S.deps.effective_folder, checkout)
+    if ok and got and got ~= "" then
+      resolved = got
+    end
+  end
+  return checkout, resolved and pathutil.normalize(resolved) or checkout
 end
 
 -- 提示噪音判据: 只有能改变用户下一步动作的事实才弹窗 (三方根仅 jar 导航、
@@ -170,7 +201,8 @@ end
 
 local function drain_queue()
   while S.active < M.MAX_CONCURRENT_SCANS and #S.queue > 0 do
-    local root = table.remove(S.queue, 1)
+    local job = table.remove(S.queue, 1)
+    local checkout, root = job.checkout, job.module_root
     S.queued[root] = nil
     S.running[root] = true
     S.active = S.active + 1
@@ -179,7 +211,7 @@ local function drain_queue()
       -- flush, drain) fires when it actually completes — synchronously in
       -- the mock harness, on the event loop under nvim
       async.run(function()
-        M._scan_root(root)
+        M._scan_root(checkout, root)
       end, function()
         S.running[root] = nil
         S.active = S.active - 1
@@ -192,7 +224,7 @@ local function drain_queue()
         -- pcall yield), 所以在这里兜底。
         local sess = S.sessions[root]
         if not sess then
-          sess = { phase = "failed" }
+          sess = { phase = "failed", checkout = checkout, module_root = root, folder = root }
           S.sessions[root] = sess
         elseif sess.phase == nil or sess.phase == "scanning" then
           sess.phase = "failed"
@@ -219,76 +251,61 @@ end
 ---Apply a new module selection: drop the ready state and re-plan. If a scan
 ---is already running for the root, wait for it first (run_for would just
 ---join the in-flight scan and the new selection would never be planned).
-function M.apply_selection(root)
-  root = pathutil.normalize(root)
-  M.wait_for(root, function()
-    S.sessions[root] = nil
-    M.run_for(root)
+function M.apply_selection(checkout, module_root)
+  checkout, module_root = pair(checkout, module_root)
+  M.wait_for(module_root, function()
+    S.sessions[module_root] = nil
+    M.run_for(checkout, module_root)
   end)
 end
 
----Queue one run for the root; repeated triggers join the running scan.
-function M.run_for(root)
-  root = pathutil.normalize(root)
-  if S.inflight[root] then
-    if busy(root) then
+---Queue one run for the module_root; repeated triggers join the running scan.
+---The session is keyed by module_root because that is the jdt.ls workspace;
+---`checkout` travels with the job as the cache/index anchor.
+function M.run_for(checkout, module_root)
+  checkout, module_root = pair(checkout, module_root)
+  if S.inflight[module_root] then
+    if busy(module_root) then
       return -- joins the running (or queued) scan; flush_for fires on completion
     end
     -- 死 waiter: 上一个扫描已结束却没有 flush (例如错误路径), 丢掉重来
-    S.inflight[root] = nil
+    S.inflight[module_root] = nil
   end
-  local sess = S.sessions[root]
-  if sess and settled(root, sess) then
+  local sess = S.sessions[module_root]
+  if settled(sess) then
     return -- already applied (ready, or source-only with an unchanged stamp)
   end
   if sess and sess.phase == "scanning" then
     -- 没有在跑的扫描却处于 scanning: 上一次失败了, 归一后重新排队
     sess.phase = "idle"
   end
-  S.inflight[root] = { cbs = {} }
-  S.queued[root] = true
-  S.queue[#S.queue + 1] = root
+  S.inflight[module_root] = { cbs = {} }
+  S.queued[module_root] = true
+  S.queue[#S.queue + 1] = { checkout = checkout, module_root = module_root }
   drain_queue()
 end
 
----Run a callback when the current scan for root finished (immediately if
----none is running).
-function M.wait_for(root, cb)
-  root = pathutil.normalize(root)
-  if not S.inflight[root] or not busy(root) then
-    S.inflight[root] = nil
+---Run a callback when the current scan for module_root finished.
+function M.wait_for(module_root, cb)
+  module_root = pathutil.normalize(module_root)
+  if not S.inflight[module_root] or not busy(module_root) then
+    S.inflight[module_root] = nil
     cb()
     return
   end
-  table.insert(S.inflight[root].cbs, cb)
+  table.insert(S.inflight[module_root].cbs, cb)
 end
 
----Run for `root` scoped to `folder` (the effective window scope, scope.lua).
----A settled session planned for a DIFFERENT folder is re-planned on the spot —
----the jar cache and the build index stay valid, so the re-plan is a cheap
----closure computation; anything else joins the normal queue. The
----FileType/VimEnter triggers call this so moving between subtrees (or
----opening an AOSP file from a session whose cwd is elsewhere) never needs
----a restart.
-function M.run_for_scoped(root, folder)
-  root = pathutil.normalize(root)
-  if folder ~= nil and folder ~= "" then
-    folder = pathutil.normalize(folder)
-    local sess = S.sessions[root]
-    if sess and settled(root, sess) and sess.folder and sess.folder ~= folder then
-      local old_rel = pathutil.relative(root, sess.folder) or sess.folder
-      local new_rel = pathutil.relative(root, folder) or folder
-      log(
-        string.format(
-          "[aosp-nav] window scope changed: %s -> %s; re-planning the session",
-          old_rel,
-          new_rel
-        )
-      )
-      S.sessions[root] = nil
-    end
+---Run for one checkout scoped to its module_root. A settled session planned
+---for another folder is re-planned; production callers resolve both from the
+---same root_context, so a foreign client can never hijack this session.
+function M.run_for_scoped(checkout, module_root)
+  checkout, module_root = pair(checkout, module_root)
+  local sess = S.sessions[module_root]
+  if sess and settled(sess) and sess.folder and pathutil.normalize(sess.folder) ~= module_root then
+    S.sessions[module_root] = nil
   end
-  M.run_for(root)
+  M.run_for(checkout, module_root)
 end
 
 -- -------------------------------------------------------------- helpers --
@@ -317,14 +334,14 @@ end
 ---next trigger re-plans and upgrades the session to the full jar list. Never
 ---write `source-only` as `ready`: the four settled() call sites would then
 ---short-circuit forever and a later build would never be picked up.
-settled = function(root, sess)
+settled = function(sess)
   if not sess then
     return false
   end
   if sess.phase == "ready" then
     return true
   end
-  return sess.phase == "source-only" and build_stamp(root) == sess.source_only_stamp
+  return sess.phase == "source-only" and build_stamp(sess.checkout) == sess.source_only_stamp
 end
 
 ---The first workspace folder that lies INSIDE `root` (or equals it).
@@ -344,16 +361,25 @@ local function window_folder_for(root)
 end
 M._window_folder_for = window_folder_for
 
----The effective window scope for `root` (scope.lua via deps; falls back to
----the workspace-folder probing when the host does not provide one).
-local function effective_folder_for(root)
-  if S.deps and S.deps.effective_folder then
-    local ok, f = pcall(S.deps.effective_folder, root)
+---The effective window scope. Production always passes the module_root
+---derived by init.root_context; older callers fall back to deps.
+local function effective_folder_for(checkout, module_root)
+  if module_root ~= nil and module_root ~= "" then
+    return pathutil.normalize(module_root)
+  end
+  if S.deps and S.deps.module_root_for then
+    local ok, f = pcall(S.deps.module_root_for, checkout)
     if ok and f and f ~= "" then
       return pathutil.normalize(f)
     end
   end
-  return window_folder_for(root)
+  if S.deps and S.deps.effective_folder then
+    local ok, f = pcall(S.deps.effective_folder, checkout)
+    if ok and f and f ~= "" then
+      return pathutil.normalize(f)
+    end
+  end
+  return window_folder_for(checkout)
 end
 M._effective_folder_for = effective_folder_for
 
@@ -396,16 +422,18 @@ local function list_contains(list, value)
   return false
 end
 
----Adapt the start fragment and the live source set when the jdt.ls client
----root has been lifted to a common ancestor (an out-of-tree symlinked vendor
----directory). The AOSP root still owns jars/session/cache; only the LSP
----project layout changes. Called from BOTH settings construction sites so
----the start fragment and the live push stay byte-for-byte compatible.
----@param opts table|nil { skip_java_roots_bfs = boolean } for the cold start
----  fragment: use cached java roots only, never block FileType on a walk.
----@return table|nil source_paths paths relative to the jdt.ls client root
----@return table import_exclusions
-local function workspace_adjust(root, folder, sp, io_, opts)
+---Source paths for the jdt.ls project: paths are relative to module_root
+---(no rebase, no lift). Aggregate modules additionally receive the Java/Kotlin
+---roots discovered below their own directory, so multiple repos in one
+---aggregate are all navigable from the same client.
+---@param checkout string cache/index anchor
+---@param module_root string jdt.ls client root
+---@param sp table|nil planned { rel_paths, abs_paths }
+---@param io_ table injected io
+---@param opts table|nil { skip_java_roots_bfs = boolean }
+---@return table|nil source paths relative to module_root
+---@return table import exclusions
+local function client_source_paths(checkout, module_root, sp, io_, opts)
   opts = opts or {}
   local cfg = S.deps.cfg()
   local exclusions = {}
@@ -414,61 +442,53 @@ local function workspace_adjust(root, folder, sp, io_, opts)
       exclusions[#exclusions + 1] = p
     end
   end
-  local rel = sp and sp.rel_paths or nil
-  if folder == nil or folder == "" then
-    return rel, exclusions
-  end
-  local ok, ws = pcall(function()
-    return S.deps.workspace_root_for and S.deps.workspace_root_for(root) or nil
-  end)
-  if not ok or ws == nil then
-    ws = nil
-  end
-  ws = ws and pathutil.normalize(ws) or nil
-  if ws == nil or ws == pathutil.normalize(root) then
-    return rel, exclusions
-  end
-  jdtls_channel.register_workspace(root, ws)
-  -- jdt.ls resolves sourcePaths against ITS root, no longer the AOSP scope.
-  -- Pass io_ so alias-prefixed roots are canonicalized to the same form as
-  -- Neovim's document URIs (see rebase_source_paths).
-  rel = workspace_root.rebase_source_paths(rel, folder, ws, io_) or {}
-  -- The linked directory itself also needs a source root: otherwise gd works
-  -- for the open file (its URI is inside the workspace) but not for sibling
-  -- classes in the same vendor tree.
-  -- The link set was already resolved by root_dir / workspace_root_for;
-  -- reusing it avoids a second (synchronous) symlink walk here. The store
-  -- carries the per-target java-root disk cache, so a second nvim process
-  -- never has to BFS the aggregate vendor tree again.
-  local links = nil
-  if S.deps.links_for then
-    local ok_links, got = pcall(S.deps.links_for, root)
-    if ok_links then
-      links = got
+  local rel = nil
+  if sp and sp.rel_paths then
+    rel = {}
+    for _, p in ipairs(sp.rel_paths) do
+      rel[#rel + 1] = p
     end
   end
-  local ok_paths, linked = pcall(workspace_root.linked_source_paths, root, ws, io_, {
-    links = links,
-    store = S.deps.store,
-    skip_bfs = opts.skip_java_roots_bfs,
-  })
-  if ok_paths then
-    for _, link in ipairs(linked or {}) do
-      if not list_contains(rel, link.rel) then
-        rel[#rel + 1] = link.rel
-      end
-      if sp then
-        sp.abs_paths = sp.abs_paths or {}
-        if not list_contains(sp.abs_paths, link.abs) then
-          sp.abs_paths[#sp.abs_paths + 1] = link.abs
+  if module_root == nil or module_root == "" then
+    return rel, exclusions
+  end
+  local aggregates = {}
+  if S.deps.aggregates_for then
+    local ok, got = pcall(S.deps.aggregates_for, checkout)
+    if ok and type(got) == "table" then
+      aggregates = got
+    end
+  end
+  local aggregate = false
+  for _, entry in ipairs(aggregates) do
+    if pathutil.normalize(entry.abs or "") == pathutil.normalize(module_root) then
+      aggregate = true
+      break
+    end
+  end
+  if aggregate and S.deps.java_roots_for then
+    local ok, roots = pcall(
+      S.deps.java_roots_for,
+      checkout,
+      module_root,
+      io_,
+      { skip_bfs = opts.skip_java_roots_bfs == true }
+    )
+    if ok and type(roots) == "table" then
+      for _, abs in ipairs(roots) do
+        local r = agg_roots.canonical_rel(abs, module_root, io_)
+        if r ~= nil and r ~= "" and not list_contains(rel or {}, r) then
+          rel = rel or {}
+          rel[#rel + 1] = r
+        end
+        if sp then
+          sp.abs_paths = sp.abs_paths or {}
+          if not list_contains(sp.abs_paths, abs) then
+            sp.abs_paths[#sp.abs_paths + 1] = abs
+          end
         end
       end
     end
-  end
-  -- Prevent the lifted ancestor from being imported as a whole new tree
-  -- (the real AOSP checkout is far too big for jdt.ls to index on its own).
-  if not list_contains(exclusions, "**/*") then
-    exclusions[#exclusions + 1] = "**/*"
   end
   return rel, exclusions
 end
@@ -500,23 +520,21 @@ local function push_scope(sess)
   return pathutil.normalize(folder)
 end
 
----Composite identity for the pushed-source record.
----
----A lifted workspace collapses every window scope of one checkout onto the
----same jdt.ls client root (the common ancestor). Keying only by that root
----made a wide scope's root list look "stale" to a narrow scope, which then
----removed them one by one (137 serial commands, ~2 minutes). The persisted
----part carries scope + client root; the in-memory part also carries the
----client id so a warm restart cannot reuse another client's signature.
----The "v2\0" prefix deliberately excludes v1 records (plain client-root
----keys): a record we cannot identify is treated as absent, never as a
----"remove everything" instruction.
+---Composite identity for the pushed-source record. The persisted key carries
+---(checkout, module_root, client_root); the "v3\0" prefix deliberately
+---excludes v1/v2 records, which cannot identify a two-level workspace and
+---must never be used to diff source roots.
 ---@return table { scope, client_root, persisted_key, sig_key }
-local function push_identity(root, sess, client)
+local function push_identity(checkout, module_root, sess, client)
   local scope = push_scope(sess)
   local raw_root = client_root_dir(client)
   local client_root = (raw_root == nil or raw_root == "") and "" or pathutil.normalize(raw_root)
-  local persisted_key = "v2\0" .. scope .. "\0" .. client_root
+  local persisted_key = "v3\0"
+    .. pathutil.normalize(checkout)
+    .. "\0"
+    .. pathutil.normalize(module_root)
+    .. "\0"
+    .. client_root
   return {
     scope = scope,
     client_root = client_root,
@@ -552,13 +570,27 @@ local function prune_cycle_done(current_id)
   end
 end
 
-local function apply_to_client_impl(root, sess, client)
+local function apply_to_client_impl(root_arg, sess, client)
   local deps = S.deps
-  local identity = push_identity(root, sess, client)
+  local checkout = sess.checkout or pathutil.normalize(root_arg)
+  local module_root = sess.module_root or sess.folder or pathutil.normalize(root_arg)
+  local root = checkout -- store/notifications stay keyed by checkout
+  local dir = client_root_dir(client)
+  if dir == nil or pathutil.normalize(dir) ~= pathutil.normalize(module_root) then
+    log(
+      string.format(
+        "[aosp-nav] refusing apply: client root %s does not match module_root %s",
+        tostring(dir),
+        tostring(module_root)
+      )
+    )
+    return
+  end
+  local identity = push_identity(checkout, module_root, sess, client)
   sess.applied_clients = sess.applied_clients or {}
-  -- Same client id can legitimately apply again after the window scope
-  -- changed; keep one claim per (client, scope) instead of one per client.
-  sess.applied_clients[client.id .. "\0" .. identity.scope] = true
+  -- One claim per (client, module_root): two strictly bound clients in one
+  -- checkout must never steal each other's apply.
+  sess.applied_clients[client.id .. "\0" .. pathutil.normalize(module_root)] = true
   prune_cycle_done(client.id)
   -- One monotonically increasing token per apply. Every async continuation
   -- spawned below (push cycle, stale-root removal, heal) captures it and
@@ -568,7 +600,7 @@ local function apply_to_client_impl(root, sess, client)
   sess.apply_gen = (sess.apply_gen or 0) + 1
   local gen = sess.apply_gen
   local function still_current()
-    if S.sessions[root] ~= sess or sess.apply_gen ~= gen then
+    if S.sessions[module_root] ~= sess or sess.apply_gen ~= gen then
       return false
     end
     -- Single-client gate: a client explicitly replaced by a different AOSP
@@ -588,11 +620,10 @@ local function apply_to_client_impl(root, sess, client)
   -- absolute entries and resolves relative ones against its own project
   -- root (InvisibleProjectImporter.getSourcePaths). Roots outside the
   -- client root cannot be injected that way — they keep jar navigation.
-  local dir = client_root_dir(client)
   local sp_rel = nil
   local skipped = 0
   if sess.source_paths and dir then
-    local base = pathutil.normalize(dir)
+    local base = pathutil.normalize(module_root)
     sp_rel = {}
     -- Neovim canonicalizes buffer names, so the LSP document URI is the real
     -- path while a scanned source root may keep the checkout's alias prefix.
@@ -600,7 +631,7 @@ local function apply_to_client_impl(root, sess, client)
     -- form before rebasing it to the client root (see canonical_rel).
     local io_ = { realpath = fs.realpath }
     for _, abs in ipairs(sess.source_paths.abs_paths) do
-      local rel = workspace_root.canonical_rel(abs, base, io_)
+      local rel = agg_roots.canonical_rel(abs, base, io_)
       if rel == nil then
         skipped = skipped + 1
       else
@@ -760,7 +791,7 @@ local function apply_to_client_impl(root, sess, client)
       if
         not still_current()
         or sess.apply_gen ~= expected_gen
-        or jdtls_channel.client_for(root) ~= client
+        or jdtls_channel.client_for(module_root) ~= client
       then
         return
       end
@@ -866,7 +897,7 @@ local function apply_to_client_impl(root, sess, client)
     -- let the push (and its cycle's second step) settle first: the removals
     -- must not race the UpdateClasspathJob rewrites
     vim.defer_fn(function()
-      if not still_current() or jdtls_channel.client_for(root) ~= client then
+      if not still_current() or jdtls_channel.client_for(module_root) ~= client then
         return
       end
       jdtls_channel.remove_source_paths(client, abs_paths, {
@@ -896,7 +927,7 @@ local function apply_to_client_impl(root, sess, client)
           -- results: a hung removal may still be applied (or not) by the
           -- server after the callback. Decide once the server settled.
           vim.defer_fn(function()
-            if not still_current() or jdtls_channel.client_for(root) ~= client then
+            if not still_current() or jdtls_channel.client_for(module_root) ~= client then
               return
             end
             local xml = jdtls_channel.invisible_classpath_xml(client, dir)
@@ -1077,7 +1108,7 @@ end
 local function report_apply_failure(root, sess, err)
   log("[aosp-nav] jdt.ls apply failed: " .. tostring(err))
   sess.apply_failed = tostring(err)
-  if S.sessions[root] == sess then
+  if S.sessions[sess.module_root or sess.folder or root] == sess then
     sess.phase = "failed"
   end
   if S.deps.status then
@@ -1105,7 +1136,10 @@ apply_to_client = function(root, sess, client)
   -- Mark the client as claimed now: several FileType/attach events can
   -- arrive before ServiceReady, and each would otherwise queue a delivery.
   sess.applied_clients = sess.applied_clients or {}
-  sess.applied_clients[client.id .. "\0" .. push_scope(sess)] = true
+  sess.applied_clients[client.id .. "\0" .. pathutil.normalize(
+    sess.module_root or sess.folder or root
+  )] =
+    true
   jdtls_channel.when_ready(client, function()
     local ok, err = pcall(apply_to_client_impl, root, sess, client)
     if not ok then
@@ -1114,13 +1148,9 @@ apply_to_client = function(root, sess, client)
   end)
 end
 
----A jdt.ls attach re-applies exactly ONE settled session: the root that
----currently owns the client's (possibly lifted) workspace, or — for an
----in-tree client root — the closest matching root. Re-applying every
----settled session made N sessions push to one client, which cascaded into
----heal/create cycles and fresh attaches. The (client, scope) claim keeps
----per-buffer attaches of the same client from re-pushing; a restart gets a
----new client id and is re-applied once.
+---A jdt.ls attach re-applies exactly ONE settled session: the one keyed by
+---the client's module_root. There is no registry scan and no lifted ancestor;
+---a foreign client root simply has no session here.
 register_attach_reapply = function()
   if attach_reapply_registered then
     return
@@ -1131,37 +1161,18 @@ register_attach_reapply = function()
     if dir == nil then
       return
     end
-    local active_root = jdtls_channel.active_root_for_workspace(dir)
-    if active_root == nil then
-      -- In-tree scopes are their own client root: pick the most specific
-      -- session instead of pushing every session whose root contains dir.
-      local best = nil
-      for root in pairs(S.sessions) do
-        if jdtls_channel.root_matches_client(root, dir) and (best == nil or #root > #best) then
-          best = root
-        end
-      end
-      active_root = best
-    end
-    local sess = active_root and S.sessions[active_root]
-    if sess == nil then
-      return
-    end
-    -- A stale session from another window scope must not claim this client.
-    -- effective_folder_for() is pcall-protected by construction.
-    local current_scope = effective_folder_for(active_root) or ""
-    local scope = push_scope(sess)
-    if current_scope ~= scope then
+    dir = pathutil.normalize(dir)
+    local sess = S.sessions[dir]
+    if sess == nil or sess.checkout == nil or sess.module_root ~= dir then
       return
     end
     if
-      settled(active_root, sess)
+      settled(sess)
       and sess.jars ~= nil
-      and not (sess.applied_clients and sess.applied_clients[client.id .. "\0" .. scope])
-      and jdtls_channel.root_matches_client(active_root, dir)
+      and not (sess.applied_clients and sess.applied_clients[client.id .. "\0" .. dir])
     then
-      log("[aosp-nav] jdt.ls attached again; re-applying the live push for " .. active_root)
-      local ok, err = pcall(apply_to_client, active_root, sess, client)
+      log("[aosp-nav] jdt.ls attached again; re-applying the live push for " .. dir)
+      local ok, err = pcall(apply_to_client, sess.checkout, sess, client)
       if not ok then
         log("[aosp-nav] warm re-apply failed: " .. tostring(err))
       end
@@ -1171,7 +1182,7 @@ end
 
 -- Version of the derived start-settings fragment stored on disk. Bump when
 -- build_settings() changes shape so old fragments are never replayed.
-local SETTINGS_CACHE_VERSION = 2
+local SETTINGS_CACHE_VERSION = 4
 
 local function sorted_copy(list)
   local out = {}
@@ -1210,14 +1221,13 @@ end
 ---A single checkout can host many scopes (Wifi / Connectivity / frameworks),
 ---so the cache keeps one fragment per scope instead of invalidating the whole
 ---file when the user opens a historic file from another module.
-local function settings_scope_key(root, folder, modules)
-  local ws = nil
-  pcall(function()
-    ws = S.deps.workspace_root_for and S.deps.workspace_root_for(root) or nil
-  end)
+local function settings_scope_key(checkout, module_root, modules)
   local ok, encoded = pcall(json.encode, {
-    folder = folder or "",
-    client_root = ws and pathutil.normalize(ws) or "",
+    layout = "module-root-v1",
+    checkout = pathutil.normalize(checkout),
+    module_root = pathutil.normalize(module_root),
+    folder = pathutil.normalize(module_root),
+    client_root = pathutil.normalize(module_root),
     modules = sorted_copy(modules),
   })
   if not ok then
@@ -1276,6 +1286,8 @@ local function save_start_settings(root, base, scope, settings, jars, sp, extras
   pcall(store.write_settings, store, root, {
     key = base,
     scope = scope,
+    checkout = pathutil.normalize(root),
+    module_root = pathutil.normalize(extras and extras.module_root or root),
     settings = settings,
     jars = jars or {},
     sp = sp or {},
@@ -1335,25 +1347,26 @@ end
 ---Cheap inputs shared by the start-settings decision and the derivation.
 ---Nothing here touches the soong index: stats, small JSON reads and the
 ---(memoized) symlink map only.
-local function settings_inputs(root)
+local function settings_inputs(checkout, module_root)
+  checkout, module_root = pair(checkout, module_root)
   local cfg = S.deps.cfg()
   local ex = config_mod.effective_exclusions(cfg, defaults_mod.defaults)
   local fhash = cache_model.filters_hash(ex)
-  local cache = S.deps.store:read_cache(root)
-  local stamp = build_stamp(root)
+  local cache = S.deps.store:read_cache(checkout)
+  local stamp = build_stamp(checkout)
   local cache_ok = cache ~= nil
     and cache_model.is_cache_valid(cache, cache_model.CACHE_VERSION, fhash, stamp)
   local jars = cache_ok and cache.jars or nil
   if jars ~= nil and #jars == 0 then
     jars = nil
   end
-  local folder = effective_folder_for(root)
+  local folder = effective_folder_for(checkout, module_root)
   local root_window = folder ~= nil
-    and pathutil.relative(pathutil.normalize(folder), pathutil.normalize(root)) == ""
+    and pathutil.relative(pathutil.normalize(folder), pathutil.normalize(checkout)) == ""
   local modules = nil
   local explicit = nil
   if folder ~= nil then
-    explicit = module_selection.get(S.deps.store:load(root), root, folder)
+    explicit = module_selection.get(S.deps.store:load(checkout), checkout, folder)
     modules = explicit
     if modules == nil and root_window then
       -- root window: same derived defaults as the live scan (see _scan_root)
@@ -1366,12 +1379,14 @@ local function settings_inputs(root)
     stamp = stamp,
     cache_ok = cache_ok,
     jars = jars,
+    checkout = checkout,
+    module_root = module_root,
     folder = folder,
     root_window = root_window,
     modules = modules,
     explicit = explicit,
-    base = settings_base_key(root, cfg, fhash, stamp, cache_ok),
-    scope = settings_scope_key(root, folder, modules),
+    base = settings_base_key(checkout, cfg, fhash, stamp, cache_ok),
+    scope = settings_scope_key(checkout, module_root, modules),
   }
 end
 
@@ -1380,17 +1395,17 @@ M._settings_inputs = settings_inputs
 ---The full fragment already available (settled session or disk cache), else
 ---nil. NEVER triggers a derivation: the jdt.ls start gate uses this to decide
 ---whether it may initialize now or must wait for the async scan.
-function M.ready_settings(root)
+function M.ready_settings(checkout, module_root)
   if not S.deps then
     return nil
   end
-  root = pathutil.normalize(root)
-  local sess = S.sessions[root]
-  if sess and settled(root, sess) and sess.settings_fragment then
+  checkout, module_root = pair(checkout, module_root)
+  local sess = S.sessions[module_root]
+  if sess and settled(sess) and sess.settings_fragment then
     return sess.settings_fragment
   end
-  local I = settings_inputs(root)
-  local cached = cached_start_settings(root, I.base, I.scope)
+  local I = settings_inputs(checkout, module_root)
+  local cached = cached_start_settings(checkout, I.base, I.scope)
   return cached and cached.settings or nil
 end
 
@@ -1401,23 +1416,21 @@ end
 ---reads them once at initialize, and a stale jar cache must never withhold
 ---them (buildship would import the gradle/eclipse projects and suppress the
 ---invisible project). jars/sourcePaths arrive with the full fragment.
-function M.start_only_settings(root)
+function M.start_only_settings(checkout, module_root)
   if not S.deps then
     return nil
   end
-  root = pathutil.normalize(root)
-  local I = settings_inputs(root)
+  checkout, module_root = pair(checkout, module_root)
+  local I = settings_inputs(checkout, module_root)
   local io_ = fs.io()
-  -- In a lifted workspace the "**/*" exclusion is start-only too; it keeps
-  -- jdt.ls from importing the lifted common ancestor as one giant project.
-  -- Unknown java roots below external links are deliberately NOT walked
-  -- here: the async scan pushes them through the existing source cycle.
-  local rel, import_exclusions = workspace_adjust(root, I.folder, nil, io_, {
+  -- Aggregate java roots use the cached answer only: the cold start must not
+  -- BFS a vendor tree on the FileType path.
+  local rel, import_exclusions = client_source_paths(checkout, module_root, nil, io_, {
     skip_java_roots_bfs = true,
   })
-  return jdtls_channel.build_settings(root, { source_paths = rel }, {
+  return jdtls_channel.build_settings(checkout, { source_paths = rel }, {
     import_exclusions = import_exclusions,
-    autobuild_off = autobuild_off_for(root, I.folder, rel and #rel or 0),
+    autobuild_off = autobuild_off_for(checkout, module_root, rel and #rel or 0),
   })
 end
 
@@ -1427,76 +1440,75 @@ end
 ---derives the fragment synchronously for direct callers; the jdtls opts hook
 ---no longer takes this path on a cold scope (see M.start_only_settings).
 ---Returns the `java` settings table (never nil once the plugin is set up).
-function M.cached_java_settings(root)
+function M.cached_java_settings(checkout, module_root)
   if not S.deps then
     return nil
   end
-  root = pathutil.normalize(root)
-  local sess = S.sessions[root]
-  if sess and settled(root, sess) and sess.settings_fragment then
+  checkout, module_root = pair(checkout, module_root)
+  local sess = S.sessions[module_root]
+  if sess and settled(sess) and sess.settings_fragment then
     return sess.settings_fragment
   end
-  local I = settings_inputs(root)
-  -- A previous session already derived this exact fragment. Reading a few KB
-  -- replaces the ~2 s cold computation (index decode + auto module selection
-  -- + jar plan) that the jdtls opts hook otherwise pays while the first Java
-  -- buffer is opening.
-  local hit = cached_start_settings(root, I.base, I.scope)
+  local I = settings_inputs(checkout, module_root)
+  local hit = cached_start_settings(checkout, I.base, I.scope)
   if hit then
     return hit.settings
   end
-  local cfg, jars, folder, modules, root_window = I.cfg, I.jars, I.folder, I.modules, I.root_window
+  local cfg, jars, folder, modules, root_window =
+    I.cfg, I.jars, module_root, I.modules, I.root_window
   local base, scope = I.base, I.scope
-
   local io_ = fs.io()
   local load_index = function()
-    return mi.load_index(root, log, io_.read_file, io_.decode, io_.stat, compact_index_opts(root))
+    return mi.load_index(
+      checkout,
+      log,
+      io_.read_file,
+      io_.decode,
+      io_.stat,
+      compact_index_opts(checkout)
+    )
   end
 
-  -- sourcePaths are consumed when jdt.ls CREATES the invisible project: the
-  -- fragment must carry the folder-relative roots even when the jars are not
-  -- known yet. A project created before them is healed in place by the
-  -- ServiceReady-gated live push / source cycle, without restarting jdt.ls.
+  -- Source roots are relative to module_root; jars/index stay anchored at
+  -- checkout. jdt.ls consumes these paths when it CREATES the project.
   local sp = nil
   if folder ~= nil then
     local ok, got = pcall(
       source_paths.collect_desired,
       cfg,
-      root,
+      checkout,
       folder,
       modules,
       io_,
       load_index,
       function() end,
-      S.deps.current_file and S.deps.current_file(root) or nil
+      S.deps.current_file and S.deps.current_file(checkout) or nil
     )
     if ok then
       sp = got
     end
   end
-  -- Same modules the source paths resolved (auto picks included), so the
-  -- start fragment's jar list equals the scan's. A root window always
-  -- starts from the full jar list (see the jar plan note in _scan_root):
-  -- the selection scopes sourcePaths only.
   local eff_modules = (sp and sp.modules) or modules or {}
   local jar_selection = root_window and {} or eff_modules
   local plan = nil
   if jars ~= nil then
-    local ok, p = pcall(jar_plan.compute_injected_jars, root, jar_selection, jars, function() end, {
-      io = io_,
-      folder = folder,
-      import_exclusions = cfg._guard_exclusions or {},
-      load_index = load_index,
-    })
+    local ok, p = pcall(
+      jar_plan.compute_injected_jars,
+      checkout,
+      jar_selection,
+      jars,
+      function() end,
+      {
+        io = io_,
+        folder = folder,
+        import_exclusions = cfg._guard_exclusions or {},
+        load_index = load_index,
+      }
+    )
     if ok then
       plan = p
     end
   end
-  -- Same data deletion the scan applies (see _scan_root): a module jar whose
-  -- source root is injected is a duplicate definition. Keeping the start
-  -- fragment identical to the scan plan also stops the live push from
-  -- rewriting the classpath right after startup (every rewrite rebuilds the
-  -- project and discards the index).
   local plan_jars = plan and plan.jars or nil
   local drop_candidates = plan and plan.modules or nil
   if plan ~= nil and plan.mode ~= "closure" then
@@ -1506,48 +1518,43 @@ function M.cached_java_settings(root)
     local injected = {}
     for _, m in ipairs(drop_candidates) do
       for _, r in ipairs(sp.rel_paths) do
-        local rel_root =
-          pathutil.relative(pathutil.normalize(root), pathutil.join(pathutil.normalize(folder), r))
+        local rel_root = pathutil.relative(
+          pathutil.normalize(checkout),
+          pathutil.join(pathutil.normalize(folder), r)
+        )
         if rel_root == m or (rel_root and rel_root:sub(1, #m + 1) == m .. "/") then
           injected[#injected + 1] = m
           break
         end
       end
     end
-    plan_jars =
-      jar_plan.drop_module_jars(plan_jars, root, injected, generated_opts_for(load_index, injected))
+    plan_jars = jar_plan.drop_module_jars(
+      plan_jars,
+      checkout,
+      injected,
+      generated_opts_for(load_index, injected)
+    )
   end
-  -- User-configured excludes also apply at the closure/fallback exit: the
-  -- soong scan filtered them on the full list, but the closure is computed
-  -- from the build index and never sees FilterEngine. Built-in defaults are
-  -- NOT replayed here (a generated class may live in a stub-named jar);
-  -- jars with classes nobody else provides are kept with a warning.
   if plan_jars ~= nil then
-    plan_jars = exit_filter.apply(plan_jars, root, cfg, log, { io = io_ })
-    -- The closure only sorts lexicographically. Restore the legacy
-    -- dirPriority order here so a stub in a lower-priority directory cannot
-    -- win by path order when JDT takes the first classpath match.
+    plan_jars = exit_filter.apply(plan_jars, checkout, cfg, log, { io = io_ })
     if plan ~= nil and plan.mode == "closure" then
       selector.apply_dir_priority(plan_jars, defaults_mod.defaults)
     end
   end
 
-  -- Start-only: large scopes and >100 injected sourcePaths disable autobuild;
-  -- jar count is not a cost signal (see autobuild_decision).
-  local autobuild_off = autobuild_off_for(root, folder, sp and #sp.rel_paths or 0)
-  local rel_paths, import_exclusions = workspace_adjust(root, folder, sp, io_)
-
-  local fragment = jdtls_channel.build_settings(root, {
+  local autobuild_off = autobuild_off_for(checkout, folder, sp and #sp.rel_paths or 0)
+  local rel_paths, import_exclusions = client_source_paths(checkout, folder, sp, io_)
+  local fragment = jdtls_channel.build_settings(checkout, {
     jars = plan_jars,
     source_paths = rel_paths,
   }, {
     import_exclusions = import_exclusions,
     autobuild_off = autobuild_off,
   })
-  -- Warm the next nvim process: its jdtls opts hook then reads this instead
-  -- of decoding the soong index on the first Java file open.
-  local explicit = folder and module_selection.get(S.deps.store:load(root), root, folder) or nil
-  save_start_settings(root, base, scope, fragment, plan_jars or {}, sp and sp.abs_paths or {}, {
+  local explicit = folder and module_selection.get(S.deps.store:load(checkout), checkout, folder)
+    or nil
+  save_start_settings(checkout, base, scope, fragment, plan_jars or {}, sp and sp.abs_paths or {}, {
+    module_root = folder,
     mod = plan and plan.modules or eff_modules or {},
     seed = root_window and explicit == nil,
     pmode = plan and plan.mode or "cached",
@@ -1563,15 +1570,29 @@ end
 -- ------------------------------------------------------------ the scan --
 
 ---The whole scan body runs as one coroutine (drain_queue spawns it).
-function M._scan_root(root)
+---`checkout` anchors jars/cache/index; `module_root` is the session key and
+---the jdt.ls sourcePath base.
+function M._scan_root(checkout, module_root)
   if not S.deps then
     return
   end
+  checkout, module_root = pair(checkout, module_root)
+  local root = checkout -- all cache/index/status calls stay checkout-keyed
   local deps = S.deps
   local epoch = S.epoch or 0
-  local sess = S.sessions[root] or { phase = "idle", jars = {} }
-  S.sessions[root] = sess
-  S.last_root = root
+  local sess = S.sessions[module_root]
+    or {
+      phase = "idle",
+      jars = {},
+      checkout = checkout,
+      module_root = module_root,
+      folder = module_root,
+    }
+  sess.checkout = checkout
+  sess.module_root = module_root
+  sess.folder = module_root
+  S.sessions[module_root] = sess
+  S.last_root = checkout
   local cfg = deps.cfg()
   if not cfg.enabled then
     -- The user turned the plugin off: never leave a stale "scanning" in the
@@ -1634,8 +1655,8 @@ function M._scan_root(root)
   local fast = false
   local plan = nil
   if from_cache then
-    local I = settings_inputs(root)
-    local frag = cached_start_settings(root, I.base, I.scope)
+    local I = settings_inputs(checkout, module_root)
+    local frag = cached_start_settings(checkout, I.base, I.scope)
     if frag and #frag.jars > 0 then
       jars = frag.jars
       sess.jars = jars
@@ -1656,13 +1677,15 @@ function M._scan_root(root)
         module_source = "cached",
         third_party = 0,
       }
-      sess.folder = I.folder
+      sess.folder = module_root
+      sess.checkout = checkout
+      sess.module_root = module_root
       -- Recompute the "derived defaults" flag at scan time: an earlier
       -- cached_java_settings derivation may have been made under a different
       -- explicit selection, and the panel/tests rely on the live answer.
       sess.seeded_defaults = I.root_window and I.explicit == nil
-      if deps.status and I.folder then
-        deps.status.set_scope(root, I.folder)
+      if deps.status then
+        deps.status.set_scope(checkout, module_root)
       end
       -- A fragment written before the jar cache existed has no jar-plan
       -- mode; reconstruct it from the same cheap scope inputs the derivation
@@ -1783,12 +1806,12 @@ function M._scan_root(root)
     -- the effective scope (the VS Code workspace folder), NOT the raw cwd:
     -- it decides the picker listing, the auto module selection and the
     -- sourcePaths base. Root window = the whole tree.
-    local window_folder = effective_folder_for(root)
+    local window_folder = module_root
     local root_window = window_folder ~= nil
       and pathutil.relative(pathutil.normalize(window_folder), pathutil.normalize(root)) == ""
 
     local g = store:load(root)
-    -- 选择按窗口 scope 存: 在别的 scope 里选过的模块不会跑进来 (反之亦然)。
+    -- 选择按 module_root 存: 在别的 scope 里选过的模块不会跑进来 (反之亦然)。
     local modules = window_folder and module_selection.get(g, root, window_folder) or nil
 
     -- root-window defaults are DERIVED, not persisted: storing them would turn
@@ -1968,12 +1991,13 @@ function M._scan_root(root)
     -- 的成本信号，其余范围保持 autobuild。live push 不切换，避免反复重建 classpath。
     local autobuild_off = autobuild_off_for(root, window_folder, sp and #sp.rel_paths or 0)
     sess.folder = window_folder
-    if deps.status and window_folder then
-      deps.status.set_scope(root, window_folder)
+    sess.module_root = window_folder
+    sess.checkout = checkout
+    if deps.status then
+      deps.status.set_scope(checkout, module_root)
     end
-    -- start fragment (opts hook / next jdt.ls start): sourcePaths are relative
-    -- to the jdt.ls client root (a lifted ancestor in the symlink case)
-    local rel_paths, import_exclusions = workspace_adjust(root, window_folder, sp, io_)
+    -- start fragment: sourcePaths are relative to module_root.
+    local rel_paths, import_exclusions = client_source_paths(root, window_folder, sp, io_)
     sess.settings_fragment = jdtls_channel.build_settings(root, {
       jars = jars,
       source_paths = rel_paths,
@@ -1988,11 +2012,12 @@ function M._scan_root(root)
       save_start_settings(
         root,
         settings_base_key(root, cfg, fhash, stamp, true),
-        settings_scope_key(root, window_folder, modules),
+        settings_scope_key(checkout, module_root, modules),
         sess.settings_fragment,
         jars,
         sp and sp.abs_paths or {},
         {
+          module_root = module_root,
           mod = plan and plan.modules or {},
           seed = sess.seeded_defaults == true,
           pmode = plan and plan.mode or "cached",
@@ -2039,22 +2064,22 @@ function M._scan_root(root)
   --
   -- A push error is reported by report_apply_failure inside the readiness
   -- callback (which jdtls_channel wraps in its own pcall), not here.
-  local client = jdtls_channel.client_for(root)
+  local client = jdtls_channel.client_for(module_root)
   if client then
-    apply_to_client(root, sess, client)
+    apply_to_client(checkout, sess, client)
   else
     -- The scan finished while jdt.ls is still spawning (or not started).
     -- The start-time opts hook already ran with an empty jar cache, so
     -- the ONLY way the settings ever arrive is the deferred live push.
     log("[aosp-nav] jdt.ls not attached yet; deferring the live push until it attaches")
-    jdtls_channel.push_when_attached(root, function(c)
-      -- a newer scan for this root superseded us: it pushed (or deferred)
+    jdtls_channel.push_when_attached(module_root, function(c)
+      -- a newer scan for this workspace superseded us: it pushed (or deferred)
       -- on its own; do not overwrite its settings with this older plan
-      if S.sessions[root] ~= sess then
+      if S.sessions[module_root] ~= sess then
         return
       end
       log("[aosp-nav] jdt.ls attached after the scan; delivering the live push now")
-      apply_to_client(root, sess, c)
+      apply_to_client(checkout, sess, c)
     end)
   end
 
@@ -2099,16 +2124,16 @@ end
 
 ---Invalidate every idle session (config change) and re-run.
 function M.rerun_all()
-  local roots = {}
-  for root, sess in pairs(S.sessions) do
+  local jobs = {}
+  for module_root, sess in pairs(S.sessions) do
     if sess.phase ~= "scanning" then
       sess.phase = "idle"
-      roots[#roots + 1] = root
+      jobs[#jobs + 1] = { checkout = sess.checkout or module_root, module_root = module_root }
     end
   end
-  for _, root in ipairs(roots) do
-    S.sessions[root] = nil
-    M.run_for(root)
+  for _, job in ipairs(jobs) do
+    S.sessions[job.module_root] = nil
+    M.run_for(job.checkout, job.module_root)
   end
 end
 
@@ -2117,11 +2142,12 @@ end
 ---old jar cache — out may be temporary, and a source-only scan never writes
 ---a replacement; deleting it here was the one path that still broke that
 ---contract.
-function M.rescan(root, cb)
-  root = pathutil.normalize(root)
+function M.rescan(module_root, cb)
+  module_root = pathutil.normalize(module_root)
+  local prev = S.sessions[module_root]
+  local root = (prev and prev.checkout) or module_root
   local store = S.deps.store
-  M.wait_for(root, function()
-    local prev = S.sessions[root]
+  M.wait_for(module_root, function()
     local no_outputs = build_stamp(root) == nil
     if no_outputs then
       for _, base in ipairs(scanner.SOONG_BASES) do
@@ -2132,14 +2158,14 @@ function M.rescan(root, cb)
       end
     end
     local keep_cache = no_outputs or (prev ~= nil and prev.phase == "source-only")
-    S.sessions[root] = nil
+    S.sessions[module_root] = nil
     if not keep_cache then
       store:remove_cache(root)
     end
     jar_plan._reset_closure_cache()
-    M.run_for(root)
-    M.wait_for(root, function()
-      local sess = S.sessions[root]
+    M.run_for(root, module_root)
+    M.wait_for(module_root, function()
+      local sess = S.sessions[module_root]
       if cb and sess and sess.phase == "source-only" then
         local sp = sess.source_paths
         local n = sp and sp.rel_paths and #sp.rel_paths or 0

@@ -1,0 +1,212 @@
+-- java/aggregate_roots.lua: Java/Kotlin source-root discovery below one
+-- AGGREGATE directory (e.g. vendor/bundle, which holds several independent
+-- `.git` repos each with its own `java/` root).
+--
+-- This is the lift-independent half of java/workspace_root.lua, copied and
+-- adapted so the aggregate-module feature does not depend on the workspace
+-- lifting chain that a later batch removes. The original file is untouched.
+-- No `common_ancestor` / symlink walk / source rebase lives here.
+--
+-- Pure: all IO is injected (`fs.io()` in production, fakes in tests). The
+-- process cache is keyed by target and invalidated by the target directory's
+-- mtime; the optional `store` adds a per-checkout disk cache via
+-- Store:read_java_roots / write_java_roots.
+
+local pathutil = require("aosp-nav.util.path")
+
+local M = {}
+
+local SKIP_DIRS = { out = true, [".repo"] = true, [".git"] = true, node_modules = true }
+
+-- link/aggregate target -> { stamp=..., roots={ absolute java/kotlin dirs } }
+local java_root_cache = {}
+
+---Invalidate the process-level java-root cache (tests / cache reset).
+function M._reset_java_root_cache()
+  java_root_cache = {}
+end
+
+---mtime of an aggregate directory, in milliseconds. `io_.stat` is fs.stat
+---in production and an injected fake in tests; a target without a usable
+---stat simply cannot use the disk cache (its roots are still walked).
+---@param target string
+---@param io_ table
+---@return number|nil
+local function target_stamp(target, io_)
+  if io_ == nil or type(io_.stat) ~= "function" then
+    return nil
+  end
+  local ok, st = pcall(io_.stat, target)
+  if not ok or type(st) ~= "table" then
+    return nil
+  end
+  if type(st.mtime_ms) == "number" then
+    return st.mtime_ms
+  end
+  if type(st.mtime) == "table" and type(st.mtime.sec) == "number" then
+    return math.floor(st.mtime.sec * 1000 + (st.mtime.nsec or 0) / 1e6)
+  end
+  return nil
+end
+
+---Process cache first, then the per-target disk cache written by a previous
+---nvim process (or by an idle prewarm). Returns nil on any miss.
+---@return table|nil
+local function read_cached_roots(root, target, stamp, store)
+  if stamp ~= nil and root ~= nil and store and type(store.read_java_roots) == "function" then
+    local ok, roots = pcall(store.read_java_roots, store, root, target, stamp)
+    if ok and type(roots) == "table" then
+      java_root_cache[target] = { stamp = stamp, roots = roots }
+      return roots
+    end
+  end
+  local cached = java_root_cache[target]
+  if cached ~= nil and (stamp == nil or cached.stamp == stamp) then
+    return cached.roots
+  end
+  return nil
+end
+
+local function persist_roots(root, target, stamp, store, roots)
+  java_root_cache[target] = { stamp = stamp, roots = roots }
+  if stamp ~= nil and root ~= nil and store and type(store.write_java_roots) == "function" then
+    pcall(store.write_java_roots, store, root, target, stamp, roots)
+  end
+end
+
+---Bounded shallow BFS below an aggregate target. `java`/`kotlin`
+---directories are the real source roots; everything else is traversed at
+---most 5 levels deep. Split into step(budget) so a huge target can be spread
+---across several event-loop turns.
+---
+---  local step, result = M.java_roots_stepper(target, io_)
+---  while not step(64) do end       -- 64 directory entries per slice
+---  local roots = result()
+---
+---@param target string absolute aggregate directory
+---@param io_ table { list_dir, is_dir }
+---@return function step, function result
+function M.java_roots_stepper(target, io_)
+  local out = {}
+  local list_dir = io_ and io_.list_dir
+  local is_dir = io_ and io_.is_dir
+  if type(list_dir) ~= "function" or type(is_dir) ~= "function" then
+    return function()
+      return true
+    end, function()
+      return out
+    end
+  end
+  local seen = {}
+  local queue = { { dir = pathutil.normalize(target), depth = 0 } }
+  local qi = 1
+  local function step(budget)
+    budget = budget or 64
+    local processed = 0
+    while qi <= #queue and processed < budget do
+      local job = queue[qi]
+      qi = qi + 1
+      for _, name in ipairs(list_dir(job.dir) or {}) do
+        processed = processed + 1
+        if not SKIP_DIRS[name] and name:sub(1, 1) ~= "." then
+          local child = pathutil.join(job.dir, name)
+          if is_dir(child) then
+            if name == "java" or name == "kotlin" then
+              if not seen[child] then
+                seen[child] = true
+                out[#out + 1] = child
+              end
+            elseif job.depth < 5 then
+              queue[#queue + 1] = { dir = child, depth = job.depth + 1 }
+            end
+          end
+        end
+      end
+    end
+    return qi > #queue
+  end
+  local function result()
+    return out
+  end
+  return step, result
+end
+
+---Sliced variant used by an idle prewarm: a disk/process cache hit is an
+---instant (already done) walker, a miss walks in bounded directory entries.
+---@param root string|nil checkout root (disk-cache namespace)
+---@param target string aggregate directory
+---@param io_ table { list_dir, is_dir, stat? }
+---@param store table|nil Store with read_java_roots/write_java_roots
+---@return function step, function result
+function M.java_roots_walker(root, target, io_, store)
+  local stamp = target_stamp(target, io_)
+  local hit = read_cached_roots(root, target, stamp, store)
+  if hit then
+    return function()
+      return true
+    end, function()
+      return hit
+    end
+  end
+  local step, result = M.java_roots_stepper(target, io_)
+  local function sliced(budget)
+    local done = step(budget)
+    if done then
+      persist_roots(root, target, stamp, store, result())
+    end
+    return done
+  end
+  return sliced, result
+end
+
+---Synchronous derivation. `opts.skip_bfs` means "use a cached answer if one
+---exists, otherwise return nothing": the cold-start path deliberately omits
+---unknown source roots instead of blocking FileType on a long walk.
+---@param root string|nil checkout root (disk-cache namespace)
+---@param target string aggregate directory
+---@param io_ table injected io
+---@param store table|nil Store with read_java_roots/write_java_roots
+---@param opts table|nil { skip_bfs = boolean }
+---@return table absolute java/kotlin root paths
+function M.java_roots_under(root, target, io_, store, opts)
+  opts = opts or {}
+  local stamp = target_stamp(target, io_)
+  local hit = read_cached_roots(root, target, stamp, store)
+  if hit then
+    return hit
+  end
+  if opts.skip_bfs then
+    return {}
+  end
+  local step, result = M.java_roots_stepper(target, io_)
+  while not step(math.huge) do
+  end
+  local roots = result()
+  persist_roots(root, target, stamp, store, roots)
+  return roots
+end
+
+---Resolve an absolute source root to a path relative to `base`,
+---canonicalized the same way Neovim canonicalizes buffer names. The
+---canonical form wins when it still maps inside `base`; otherwise the
+---original (alias) form is kept when injectable. Returns nil only when
+---neither form is inside `base`. Real directories are unchanged by realpath.
+---@param abs string absolute source root
+---@param base string absolute base (client root / module root)
+---@param io_ table|nil optional injected io; uses io_.realpath when present
+---@return string|nil
+function M.canonical_rel(abs, base, io_)
+  abs = pathutil.normalize(abs)
+  base = pathutil.normalize(base)
+  local rel = pathutil.relative(base, abs)
+  local canon = io_ and io_.realpath or nil
+  if canon then
+    local real_rel = pathutil.relative(base, canon(abs))
+    if real_rel ~= nil then
+      rel = real_rel
+    end
+  end
+  return rel
+end
+
+return M

@@ -51,4 +51,50 @@ t.describe("util/path", function()
       t.raw_eq(path.resolve("/aosp", "/abs/path"), "/abs/path")
     end)
   end)
+
+  t.describe("match_fragment", function()
+    local doc = "/home/u/project/android17/vendor/bundle/frameworks/base/java/A.java"
+    local io_ = {
+      is_dir = function(p)
+        return p == "/home/u/project/android17/google/aosp"
+          or p == "/home/u/project/android17/vendor/bundle"
+          or p == "/home/u/project/android17/google/aosp/vendor/bundle"
+      end,
+    }
+
+    t.it("matches a fragment on a seed ancestor (form 1)", function()
+      t.raw_eq(
+        path.match_fragment("vendor/bundle", { doc }, nil),
+        "/home/u/project/android17/vendor/bundle"
+      )
+      t.raw_eq(
+        path.match_fragment("google/aosp", { "/home/u/project/android17/google/aosp/src" }),
+        "/home/u/project/android17/google/aosp"
+      )
+    end)
+
+    t.it("matches <ancestor>/<fragment> when it exists (form 2)", function()
+      t.raw_eq(
+        path.match_fragment("google/aosp", { doc }, io_),
+        "/home/u/project/android17/google/aosp"
+      )
+      t.raw_eq(
+        path.match_fragment("vendor/bundle", { "/home/u/project/android17/google/aosp" }, io_),
+        "/home/u/project/android17/google/aosp/vendor/bundle"
+      )
+    end)
+
+    t.it("never matches a partial segment or a parent escape", function()
+      t.raw_eq(path.match_fragment("aosp", { doc }, io_), nil)
+      t.raw_eq(path.match_fragment("../aosp", { doc }, io_), nil)
+      t.raw_eq(path.match_fragment("/absolute", { doc }, io_), nil)
+      t.raw_eq(path.match_fragment("", { doc }, io_), nil)
+      t.raw_eq(path.match_fragment(".", { doc }, io_), nil)
+    end)
+
+    t.it("is deterministic across seed order and needs no seeds at all to be safe", function()
+      t.raw_eq(path.match_fragment("google/aosp", {}, io_), nil)
+      t.raw_eq(path.match_fragment("google/aosp", nil, nil), nil)
+    end)
+  end)
 end)

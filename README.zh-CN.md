@@ -75,8 +75,9 @@ aosp_nav.none_ls_opts(none_ls_opts)                   -- 你的 none-ls opts 表
 ```lua
 require("aosp-nav").setup({
   enabled = true,
-  android_root = nil,           -- 不填则按打开的文件自动探测树根
-  scope = "auto",               -- "auto" 或 "tree"
+  android_root = nil,           -- 不填自动探测；也可写路径片段如 "google/aosp"
+  scope = "auto",               -- 兼容用窗口范围（"auto" | "tree"）
+  aggregate_modules = {},       -- 例：{ "vendor/bundle", { path = "vendor/bundle", checkout = "google/aosp" } }
   exclude = { jars = {}, paths = {}, globs = {} },   -- 额外的 jar 过滤规则（也会作用于 closure）
   source_roots = {},            -- 额外的源码目录
   kotlin = { enabled = true },
@@ -85,8 +86,16 @@ require("aosp-nav").setup({
 })
 ```
 
-- `scope = "auto"`（默认）：按 cwd / 当前文件推导范围并在首次使用时锁定 —— 长期在单个模块内工作时更轻。
-- `scope = "tree"`：始终以整棵 checkout 为范围 —— 经常跨模块跳转或从历史记录打开文件时更稳定。
+| 配置项 | 默认值 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `android_root` | `nil` | `string` | jar / index / 缓存的 checkout 锚点。可写绝对路径，也可写**相对路径片段**如 `"google/aosp"`：插件按文档、cwd 与已构建子树路径的尾部匹配片段，自动算出绝对锚点，无需写死机器相关的前缀。不填则自动探测。它不会成为 jdt.ls 的 `root_dir`。 |
+| `aggregate_modules` | `{}` | `string` 或 `{ path = string, checkout = string? }` 的列表 | 把「含多个独立 `.git` 仓、但希望整体当一个模块」的目录列在这里。字符串直接是目录；表形式还能指定归属的 checkout。相对路径（含 `checkout` 字段）都是路径片段，按探测到的树解析；setup 期做 canonicalize、去重，并按最长（最具体）路径优先匹配。 |
+
+- jdt.ls `root_dir` 有两条默认规则：**从 AOSP checkout 顶层打开文件时，以该 checkout 为根**（root window）；**从其它目录或历史记录打开时，取文件 canonical（realpath）路径上最近的 `.git` 工程目录**。永不 lift 到共同祖先，因此同级独立 checkout（如 `other/sibling`）不会借用别人的 classpath。若想让 `vendor/bundle` 这类聚合目录（`frameworks/base`、`build/core`、`drony` 等各是独立 `.git` 仓）整体当一个模块，就把它写进 `aggregate_modules`；插件会用限深遍历找出其中真正的 `java/` 与 `kotlin/` 源码根。
+- **平行 checkout**：一个粗粒度 `.repo` 祖先下若有多个独立构建树，自动探测无法判定构建产物属于哪一棵。把 `android_root` 写成片段 `"google/aosp"`（或绝对路径）即可点名，无需机器相关前缀，也不会产生歧义告警；否则按确定性规则选一个并告警一次。
+- `scope` 是 jdt.ls 根解析的兼容键：`"auto"` 保持上面两条默认，`"tree"` 则不管 cwd、对 checkout 内文件一律固定到 checkout 顶。cwd 在 checkout 顶时也不会认领 canonical URI 落在 checkout 外的文档 —— jdt.ls 只索引 workspace folder 覆盖的文件。
+- `scope = "auto"`（默认）：按 cwd / 当前文件推导窗口范围并在首次使用时锁定 —— 长期在单个模块内工作时更轻。
+- `scope = "tree"`：窗口范围始终为整棵 checkout —— 经常跨模块跳转或从历史记录打开文件时更稳定。
 - 你配置的 `exclude` 规则同时作用于 soong 扫描和最终的 closure/fallback classpath；内置默认规则只在扫描阶段生效。用户规则要从 closure 中删除某个 jar 前，插件会检查其类清单：若存在其它 jar 都提供不了的类，或类清单无法读取，则保留该 jar 并在 `:Aosp` / `L` 中告警。
 - `:AospModules` 或 `source_roots` 选择要跳进真实源码的模块；其他模块仍走 jar 导航。
 - Java autobuild 自动派生（整树范围下关闭）；`:Aosp` 面板显示原因。

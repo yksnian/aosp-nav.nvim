@@ -57,6 +57,23 @@ local pathutil = require("aosp-nav.util.path")
 local json = require("aosp-nav.infra.json")
 local aosp_nav = require("aosp-nav")
 
+-- Two-level roots: sessions are keyed by module_root, so tests must look up
+-- a session through the same root_context the runtime uses.
+local function clear_e2e_sessions()
+  local S = require("aosp-nav.session")._state()
+  for key in pairs(S.sessions) do
+    S.sessions[key] = nil
+  end
+end
+
+local function sess_for(seed)
+  if seed == nil then
+    return nil
+  end
+  local ctx = aosp_nav._root_context(seed)
+  return ctx.module_root and require("aosp-nav.session")._state().sessions[ctx.module_root] or nil
+end
+
 -- Each e2e case models a FRESH nvim session: clear the scope pin at the top
 -- so the first file/cwd in the case decides the (then-immutable) scope. Inside
 -- one case the pin stays set, which is exactly the "silent cross-subtree
@@ -426,141 +443,134 @@ t.describe("E2E: setup + java session", function()
     aosp_nav._clear_pinned_folders()
   end)
 
-  t.it("a vendor doc opened from its real path claims the built sibling checkout", function()
+  t.it("an out-of-tree vendor document is not owned by any checkout", function()
     local fs = require("aosp-nav.infra.fs")
     local ar = require("aosp-nav.android_root")
     local aosp_nav = require("aosp-nav")
     local coarse = "/tmp/aosp-nav-e2e-coarse-root"
     local built = coarse .. "/built-tree"
     local vendor = coarse .. "/vendor/real"
-    local link = built .. "/vendor/link"
+    local file = vendor .. "/com/example/Vendor.java"
     sh("rm -rf " .. coarse)
     mkdirs(coarse .. "/.repo")
     mkdirs(built .. "/out/soong")
     touch(built .. "/out/soong/module_bp_java_deps.json")
-    mkdirs(built .. "/vendor")
     mkdirs(vendor .. "/com/example")
-    local file = vendor .. "/com/example/Vendor.java"
     touch(file)
-    sh(string.format("ln -s %q %q", vendor, link))
     shim.shim.reset_stat_cache()
-
-    -- The shim has no fs_lstat/fs_realpath; model the vendor symlink the way
-    -- the link discovery sees it.
-    local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
-    fs.is_symlink = function(p)
-      return p == link or real_is_symlink(p)
-    end
-    fs.realpath = function(p)
-      if p == link then
-        return vendor
-      end
-      if p:find(link .. "/", 1, true) == 1 then
-        return vendor .. p:sub(#link + 1)
-      end
-      return real_realpath(p)
-    end
 
     shim._cwd = vendor -- nvim started inside the real vendor dir
     ar._reset_memo()
     aosp_nav._clear_pinned_folders()
-    t.raw_eq(
-      aosp_nav._root_for(file),
-      built,
-      "the built sibling behind the vendor link owns the document"
-    )
-    t.truthy(
-      ar.is_built(aosp_nav._root_for(file), fs.is_dir, fs.is_file),
-      "the resolved root carries build outputs"
-    )
+    local ctx = aosp_nav._root_context(file)
+    t.raw_eq(ctx.checkout, nil, "no aggregate claims a real out-of-tree document")
+    t.raw_eq(ctx.module_root, nil, "and therefore no jdt.ls workspace is claimed")
+    -- The legacy detector remains the diagnostic fallback; it never starts
+    -- a workspace for this document.
+    t.raw_eq(aosp_nav._root_for(file), coarse, "the coarse ancestor is only a cache fallback")
 
-    fs.is_symlink, fs.realpath = real_is_symlink, real_realpath
     sh("rm -rf " .. coarse)
     shim.shim.reset_stat_cache()
     ar._reset_memo()
     aosp_nav._clear_pinned_folders()
+    local _ = fs -- keep the fs local explicit for readers of this fixture
   end)
 
-  t.it("a lifted linked document must not poison a later in-tree document", function()
-    local fs = require("aosp-nav.infra.fs")
-    local wr = require("aosp-nav.java.workspace_root")
-    local aosp_nav = require("aosp-nav")
-    local outside = "/tmp/aosp-nav-e2e-lift-outside"
-    sh("rm -rf " .. outside)
-    mkdirs(outside .. "/com/example")
-    local linked_file = outside .. "/com/example/Linked.java"
-    touch(linked_file)
-    local in_tree = AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java"
-    local link = AOSP .. "/vendor/link"
-    mkdirs(AOSP .. "/vendor")
-    sh("rm -f " .. link)
-    sh(string.format("ln -s %q %q", outside, link))
-    shim.shim.reset_stat_cache() -- the shim memoizes lstat; a new dir needs a reset
+  t.it(
+    "an aggregate document gets its own module_root and never poisons an in-tree document",
+    function()
+      local fs = require("aosp-nav.infra.fs")
+      local aosp_nav = require("aosp-nav")
+      local channel = require("aosp-nav.java.jdtls_channel")
+      local outside = "/tmp/aosp-nav-e2e-lift-outside"
+      sh("rm -rf " .. outside)
+      mkdirs(outside .. "/com/example")
+      local linked_file = outside .. "/com/example/Linked.java"
+      touch(linked_file)
+      local in_tree = AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java"
+      local link = AOSP .. "/vendor/link"
+      mkdirs(AOSP .. "/vendor")
+      sh("rm -f " .. link)
+      sh(string.format("ln -s %q %q", outside, link))
+      shim.shim.reset_stat_cache()
 
-    -- The shim has no fs_lstat/fs_realpath; model the vendor symlink by
-    -- overriding the fs entry points the pure link discovery reads.
-    local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
-    fs.is_symlink = function(p)
-      return p == link or real_is_symlink(p)
-    end
-    fs.realpath = function(p)
-      if p == link then
-        return outside
+      local real_is_symlink, real_realpath = fs.is_symlink, fs.realpath
+      fs.is_symlink = function(p)
+        return p == link or real_is_symlink(p)
       end
-      if p:find(link .. "/", 1, true) == 1 then
-        return outside .. p:sub(#link + 1)
+      fs.realpath = function(p)
+        if p == link then
+          return outside
+        end
+        if p:find(link .. "/", 1, true) == 1 then
+          return outside .. p:sub(#link + 1)
+        end
+        return real_realpath(p)
       end
-      return real_realpath(p)
+
+      shim._cwd = AOSP
+      aosp_nav.set_opts({ aggregate_modules = { outside } })
+      aosp_nav._clear_pinned_folders()
+      local linked = aosp_nav._root_context(link .. "/com/example/Linked.java")
+      local inside = aosp_nav._root_context(in_tree)
+      t.raw_eq(linked.checkout, AOSP, "the aggregate belongs to the checkout")
+      t.raw_eq(linked.module_root, outside, "the aggregate itself is the module_root")
+      t.raw_eq(inside.checkout, AOSP, "an in-tree document shares the checkout")
+      t.raw_eq(inside.module_root, AOSP, "but gets its own root window module_root")
+      t.falsy(
+        channel.root_matches_client(linked.module_root, inside.module_root),
+        "strict client binding never mixes the two module_roots"
+      )
+      -- Exercise the REAL session deps (not a stub): a string variable used
+      -- as a function here used to silently disable aggregate java roots.
+      local deps = require("aosp-nav.session")._state().deps
+      local aggs = deps.aggregates_for(AOSP)
+      t.raw_eq(#aggs, 1, "the production aggregates_for resolves the aggregate")
+      t.raw_eq(aggs[1].abs, outside)
+      t.raw_eq(deps.effective_folder(AOSP), AOSP, "production effective_folder stays callable")
+      mkdirs(outside .. "/first/java")
+      local agg_roots = require("aosp-nav.java.aggregate_roots")
+      agg_roots._reset_java_root_cache()
+      agg_roots.java_roots_under(AOSP, outside, fs.io(), aosp_nav._store())
+      local settings = require("aosp-nav.session").start_only_settings(AOSP, outside)
+      t.truthy(
+        settings.project
+          and settings.project.sourcePaths
+          and #settings.project.sourcePaths == 1
+          and settings.project.sourcePaths[1] == "first/java",
+        "the production dependency chain injects the aggregate's java root"
+      )
+
+      aosp_nav.set_opts({ aggregate_modules = {} })
+      fs.is_symlink, fs.realpath = real_is_symlink, real_realpath
+      sh("rm -f " .. link)
+      sh("rm -rf " .. outside)
+      shim.shim.reset_stat_cache()
+      aosp_nav._clear_pinned_folders()
     end
-
-    shim._cwd = AOSP
-    aosp_nav._clear_pinned_folders() -- clears the symlink + workspace caches
-    local expected_lift = wr.common_ancestor(AOSP, linked_file)
-    t.raw_eq(
-      aosp_nav._workspace_root_for(AOSP, linked_file),
-      expected_lift,
-      "the linked document lifts to the common ancestor"
-    )
-    -- This is the regression: before the fix the cached lift was returned
-    -- for ANY document of this root, so an in-tree file inherited a
-    -- workspace that does not contain its canonical URI.
-    t.raw_eq(
-      aosp_nav._workspace_root_for(AOSP, in_tree),
-      AOSP,
-      "an in-tree document keeps the checkout root even after a lift"
-    )
-
-    fs.is_symlink, fs.realpath = real_is_symlink, real_realpath
-    sh("rm -f " .. link)
-    sh("rm -rf " .. outside)
-    shim.shim.reset_stat_cache()
-    aosp_nav._clear_pinned_folders()
-  end)
+  )
 
   t.it("an in-tree document never walks the checkout symlinks", function()
-    local wr = require("aosp-nav.java.workspace_root")
+    local fs = require("aosp-nav.infra.fs")
     local aosp_nav = require("aosp-nav")
     local in_tree = AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java"
-    local real_walk = wr.symlinked_dirs
+    local real_is_symlink = fs.is_symlink
     local walks = 0
-    wr.symlinked_dirs = function(...)
+    fs.is_symlink = function(p)
       walks = walks + 1
-      return real_walk(...)
+      return real_is_symlink(p)
     end
     shim._cwd = AOSP
     aosp_nav._clear_pinned_folders()
-    t.raw_eq(
-      aosp_nav._workspace_root_for(AOSP, in_tree),
-      AOSP,
-      "an in-tree document keeps the checkout root"
-    )
-    t.raw_eq(walks, 0, "an in-tree document must not trigger a symlink walk")
-    wr.symlinked_dirs = real_walk
+    local ctx = aosp_nav._root_context(in_tree)
+    t.raw_eq(ctx.module_root, AOSP, "an in-tree document keeps the checkout root")
+    t.raw_eq(walks, 0, "the new path has no symlink walk at all")
+    fs.is_symlink = real_is_symlink
     aosp_nav._clear_pinned_folders()
   end)
 
   t.it("a non-AOSP cwd never triggers a symlink walk", function()
-    local wr = require("aosp-nav.java.workspace_root")
+    local fs = require("aosp-nav.infra.fs")
     local ar = require("aosp-nav.android_root")
     local aosp_nav = require("aosp-nav")
     local plain = "/tmp/aosp-nav-e2e-plain-cwd"
@@ -569,85 +579,69 @@ t.describe("E2E: setup + java session", function()
     ar._reset_memo()
     aosp_nav._clear_pinned_folders()
     shim._cwd = plain
-    local real_dirs, real_walker = wr.symlinked_dirs, wr.symlink_walker
-    local walks, walkers = 0, 0
-    wr.symlinked_dirs = function(...)
+    local real_is_symlink = fs.is_symlink
+    local walks = 0
+    fs.is_symlink = function(p)
       walks = walks + 1
-      return real_dirs(...)
+      return real_is_symlink(p)
     end
-    wr.symlink_walker = function(...)
-      walkers = walkers + 1
-      return real_walker(...)
-    end
-    -- The startup / root_dir path used to pass the cwd straight into a
-    -- depth-3 synchronous directory walk (150-500 ms on a real home dir).
-    t.falsy(aosp_nav._root_for(plain .. "/notes/Note.java"), "a plain cwd owns no checkout")
-    t.raw_eq(aosp_nav._schedule_symlink_prewarm(plain), false, "no walker for a plain cwd")
-    t.raw_eq(walks, 0, "no synchronous checkout walk on a non-AOSP path")
-    t.raw_eq(walkers, 0, "no sliced walker on a non-AOSP path")
-    -- The guard must not block the real checkout: its walk is still allowed.
-    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), true, "a built checkout still prewarms")
-    wr.symlinked_dirs, wr.symlink_walker = real_dirs, real_walker
+    local path = plain .. "/notes/Note.java"
+    t.falsy(aosp_nav._root_context(path).module_root, "a plain cwd owns no module_root")
+    t.raw_eq(walks, 0, "no symlink lookup on a non-checkout document")
+    fs.is_symlink = real_is_symlink
     sh("rm -rf " .. plain)
     ar._reset_memo()
     aosp_nav._clear_pinned_folders()
   end)
 
-  t.it("symlink prewarm is scheduled once per root and warms the cache", function()
-    local wr = require("aosp-nav.java.workspace_root")
+  t.it("aggregate java roots are prewarmed in bounded slices", function()
+    local agg_roots = require("aosp-nav.java.aggregate_roots")
+    local fs = require("aosp-nav.infra.fs")
     local aosp_nav = require("aosp-nav")
-    aosp_nav._clear_symlink_cache()
-    local real_walker = wr.symlink_walker
-    local created = 0
-    wr.symlink_walker = function(...)
-      created = created + 1
-      return real_walker(...)
-    end
-    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), true, "first prewarm is scheduled")
-    t.raw_eq(created, 1, "prewarm creates exactly one walker per root")
-    -- defer_fn is synchronous in the harness: all slices run to completion
-    -- and the result is cached, so a second request is a no-op.
-    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), false, "a warm root is not rescheduled")
-    t.raw_eq(created, 1, "a repeated prewarm does not walk again")
-    wr.symlink_walker = real_walker
-    aosp_nav._clear_symlink_cache()
-  end)
-
-  t.it("symlink prewarm walks in bounded slices across event-loop turns", function()
-    local wr = require("aosp-nav.java.workspace_root")
-    local aosp_nav = require("aosp-nav")
-    aosp_nav._clear_symlink_cache()
-    local real_walker = wr.symlink_walker
+    aosp_nav._clear_pinned_folders()
+    agg_roots._reset_java_root_cache()
+    local real_stepper = agg_roots.java_roots_stepper
     local budgets = {}
-    wr.symlink_walker = function(...)
-      local n = 0
+    agg_roots.java_roots_stepper = function()
       return function(budget)
-        n = n + 1
         budgets[#budgets + 1] = budget
-        return n >= 3 -- this walker needs three slices to finish
+        return #budgets >= 3
       end, function()
-        return { { link = "link", target = "/outside" } }
+        return { "/tmp/aosp-nav-e2e-src/java" }
       end
     end
-    shim.shim.defer_async = true
-    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), true)
-    t.raw_eq(#budgets, 0, "scheduling alone runs no walk (main thread not blocked)")
-    t.raw_eq(shim.flush_defers(1), 1, "one slice is queued on the event loop")
-    t.raw_eq(#budgets, 1, "exactly one slice ran in the first turn")
-    t.raw_eq(budgets[1], 64, "each slice is bounded to 64 directory entries")
-    t.raw_eq(
-      aosp_nav._schedule_symlink_prewarm(AOSP),
-      false,
-      "an in-flight prewarm is not duplicated"
-    )
-    shim.flush_defers(1)
-    t.raw_eq(#budgets, 2, "second turn runs the second slice")
-    shim.flush_defers(1)
-    t.raw_eq(#budgets, 3, "third turn finishes the walk")
-    t.raw_eq(aosp_nav._schedule_symlink_prewarm(AOSP), false, "the completed walk is cached")
-    shim.shim.defer_async = false
-    wr.symlink_walker = real_walker
-    aosp_nav._clear_symlink_cache()
+    local target = "/tmp/aosp-nav-e2e-aggregate-prewarm"
+    local step, result = agg_roots.java_roots_walker(AOSP, target, fs.io(), nil)
+    t.raw_eq(step(64), false, "first slice yields")
+    t.raw_eq(step(64), false, "second slice yields")
+    t.raw_eq(step(64), true, "third slice finishes")
+    t.same_list(result(), { "/tmp/aosp-nav-e2e-src/java" })
+    t.same_list(budgets, { 64, 64, 64 }, "every slice is bounded")
+    agg_roots.java_roots_stepper = real_stepper
+    agg_roots._reset_java_root_cache()
+  end)
+
+  t.it("a warmed aggregate injects its java roots without a second walk", function()
+    local agg_roots = require("aosp-nav.java.aggregate_roots")
+    local fs = require("aosp-nav.infra.fs")
+    agg_roots._reset_java_root_cache()
+    local target = "/tmp/aosp-nav-e2e-aggregate-cached"
+    local calls = 0
+    local real_stepper = agg_roots.java_roots_stepper
+    agg_roots.java_roots_stepper = function()
+      calls = calls + 1
+      return function()
+        return true
+      end, function()
+        return { target .. "/first/java", target .. "/second/java" }
+      end
+    end
+    local roots = agg_roots.java_roots_under(AOSP, target, fs.io(), nil)
+    t.eq(#roots, 2, "multiple repos in the aggregate contribute java roots")
+    t.raw_eq(agg_roots.java_roots_under(AOSP, target, fs.io(), nil), roots)
+    t.raw_eq(calls, 1, "the warmed answer skips the second walk")
+    agg_roots.java_roots_stepper = real_stepper
+    agg_roots._reset_java_root_cache()
   end)
 
   t.it("a disabled session never leaves the statusline on scanning", function()
@@ -836,20 +830,20 @@ t.describe("E2E: setup + java session", function()
     local session = require("aosp-nav.session")
     local mi = require("aosp-nav.jar.module_index")
     local jp = require("aosp-nav.jar.jar_plan")
-    local wr = require("aosp-nav.java.workspace_root")
+    local wr = require("aosp-nav.java.aggregate_roots")
     local ic = require("aosp-nav.jar.index_cache")
     shim._cwd = AOSP
     shim.set_active_file(
       AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
       "java"
     )
-    -- Derive (or reuse) the v2 fragment and confirm it carries the live
+    -- Derive (or reuse) the v4 fragment and confirm it carries the live
     -- inputs needed to restore a session without re-deriving them.
     session._state().sessions[AOSP] = nil
     t.truthy(aosp_nav.jdtls_settings(AOSP))
     local I = session._settings_inputs(AOSP)
     local record = aosp_nav._store():read_settings(AOSP, I.scope)
-    t.raw_eq(record.version, 2, "the fragment was upgraded to v2")
+    t.raw_eq(record.version, 4, "the fragment was upgraded to v4")
     t.truthy(#record.jars > 0 and #record.sp > 0, "jars and source roots are persisted")
 
     local counts = { index = 0, decode = 0, plan = 0, linked = 0 }
@@ -857,7 +851,7 @@ t.describe("E2E: setup + java session", function()
       index = mi.load_index,
       decode = ic.decode,
       plan = jp.compute_injected_jars,
-      linked = wr.linked_source_paths,
+      linked = wr.java_roots_under,
     }
     mi.load_index = function(...)
       counts.index = counts.index + 1
@@ -871,7 +865,7 @@ t.describe("E2E: setup + java session", function()
       counts.plan = counts.plan + 1
       return real.plan(...)
     end
-    wr.linked_source_paths = function(...)
+    wr.java_roots_under = function(...)
       counts.linked = counts.linked + 1
       return real.linked(...)
     end
@@ -879,7 +873,7 @@ t.describe("E2E: setup + java session", function()
     session._state().sessions[AOSP] = nil
     session.run_for(AOSP)
     mi.load_index, ic.decode = real.index, real.decode
-    jp.compute_injected_jars, wr.linked_source_paths = real.plan, real.linked
+    jp.compute_injected_jars, wr.java_roots_under = real.plan, real.linked
 
     local sess = session._state().sessions[AOSP]
     t.raw_eq(sess.meta.source, "fragment-cache")
@@ -2431,84 +2425,95 @@ t.describe("E2E: window scope + live source-path sync", function()
     )
   end)
 
-  t.it(
-    "opening a Connectivity file scopes the session to its git project (no :cd, no restart)",
-    function()
-      shim._cwd = AOSP .. "/packages/modules/Conn" -- an explicit :cd into the subtree
-      shim.set_active_file(
-        AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java",
-        "java"
-      )
-      shim.fire_filetype("java")
-      local sess = session._state().sessions[AOSP]
-      t.truthy(sess, "session exists")
-      t.raw_eq(sess.phase, "ready")
-      t.raw_eq(sess.folder, AOSP .. "/packages/modules/Conn", "effective scope = the git project")
-      -- auto module selection derived from the scope (no explicit pick after reset)
-      t.truthy(
-        sess.plan.auto and sess.plan.auto >= 1,
-        "auto modules for the scope folder (mode="
-          .. tostring(sess.plan.mode)
-          .. " reason="
-          .. tostring(sess.plan.reason)
-          .. " module_source="
-          .. tostring(sess.source_paths and sess.source_paths.module_source)
-          .. " auto="
-          .. tostring(sess.plan.auto)
-          .. ")"
-      )
-      local has_conn = false
-      for _, m in ipairs(sess.plan.modules) do
-        if m == "packages/modules/Conn/framework/java" then
-          has_conn = true
-        end
+  t.it("a :cd into a git project gives that project its own module_root", function()
+    shim._cwd = AOSP .. "/packages/modules/Conn" -- an explicit :cd into the subtree
+    shim.set_active_file(
+      AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java",
+      "java"
+    )
+    clear_e2e_sessions()
+    shim.fire_filetype("java")
+    local sess = sess_for(shim._cwd)
+    t.truthy(sess, "session exists under the module_root key")
+    t.raw_eq(sess.phase, "ready")
+    t.raw_eq(sess.folder, AOSP .. "/packages/modules/Conn", "effective scope = the git project")
+    t.raw_eq(sess.checkout, AOSP, "the checkout stays the cache anchor")
+    t.truthy(
+      sess.plan.auto and sess.plan.auto >= 1,
+      "auto modules for the scope folder (mode="
+        .. tostring(sess.plan.mode)
+        .. " reason="
+        .. tostring(sess.plan.reason)
+        .. " module_source="
+        .. tostring(sess.source_paths and sess.source_paths.module_source)
+        .. " auto="
+        .. tostring(sess.plan.auto)
+        .. ")"
+    )
+    local has_conn = false
+    for _, m in ipairs(sess.plan.modules) do
+      if m == "packages/modules/Conn/framework/java" then
+        has_conn = true
       end
-      t.truthy(has_conn, "the Conn module is in the plan")
-      t.falsy(sess.seeded_defaults, "subtree windows never seed the frameworks/base defaults")
-      -- sourcePaths planned RELATIVE TO THE SCOPE (the 0.2.9 bug: relative to
-      -- the tree top while jdt.ls roots the invisible project at the scope)
-      t.truthy(sess.source_paths and #sess.source_paths.rel_paths >= 1)
-      t.same_list(sess.source_paths.rel_paths, { "framework/java" }, "scope-relative sourcePaths")
-      -- statusline publishes the scope
-      t.raw_eq(shim.g.aosp_nav.scope, "packages/modules/Conn")
     end
-  )
+    t.truthy(has_conn, "the Conn module is in the plan")
+    t.falsy(sess.seeded_defaults, "subtree windows never seed the frameworks/base defaults")
+    t.truthy(sess.source_paths and #sess.source_paths.rel_paths >= 1)
+    t.same_list(
+      sess.source_paths.rel_paths,
+      { "framework/java" },
+      "module-root-relative sourcePaths"
+    )
+    t.raw_eq(shim.g.aosp_nav.scope, "packages/modules/Conn")
+  end)
 
-  t.it("switching to a frameworks/base file keeps the pinned scope (silent)", function()
-    -- First resolution in this session pins the scope to Connectivity.
+  t.it("two workspaces in one nvim can hold two root_dir values with distinct -data", function()
+    shim._cwd = AOSP
+    shim.set_active_file(
+      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
+      "java"
+    )
+    clear_e2e_sessions()
+    shim.fire_filetype("java")
+    local root_ctx = aosp_nav._root_context(shim._cwd)
+    local root_sess = sess_for(shim._cwd)
+    t.raw_eq(root_ctx.module_root, AOSP, "cwd == checkout resolves the checkout")
+    t.raw_eq(root_sess.folder, AOSP)
+
     shim._cwd = AOSP .. "/packages/modules/Conn"
     shim.set_active_file(
       AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java",
       "java"
     )
     shim.fire_filetype("java")
-    t.raw_eq(session._state().sessions[AOSP].folder, AOSP .. "/packages/modules/Conn")
+    local conn_ctx = aosp_nav._root_context(shim._cwd)
+    local conn_sess = sess_for(shim._cwd)
+    t.raw_eq(conn_ctx.module_root, AOSP .. "/packages/modules/Conn", "a :cd gets the nearest .git")
+    t.truthy(conn_sess, "the second workspace has its own session")
+    t.raw_eq(conn_sess.checkout, AOSP, "both share the checkout cache anchor")
+    t.falsy(root_sess == conn_sess, "the sessions are independent")
 
-    -- Crossing into a different git project is now a no-op: no re-plan, no
-    -- second JVM, no prompt. The pinned scope stays Connectivity.
-    shim._cwd = "/tmp/aosp-nav-e2e-outside"
-    shim.set_active_file(
-      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
-      "java"
-    )
-    shim.fire_filetype("java")
-    local sess = session._state().sessions[AOSP]
-    t.truthy(sess)
-    t.raw_eq(sess.phase, "ready")
+    local opts = {
+      root_dir = function()
+        return AOSP
+      end,
+    }
+    aosp_nav.jdtls_opts(opts)
+    local root_dir_a = opts.root_dir(AOSP .. "/frameworks/base/core/java/x.java")
+    local root_dir_b =
+      opts.root_dir(AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java")
+    t.raw_eq(root_dir_a, AOSP, "the root-window buffer keeps the checkout root_dir")
     t.raw_eq(
-      sess.folder,
+      root_dir_b,
       AOSP .. "/packages/modules/Conn",
-      "scope stayed pinned after crossing subtrees"
+      "the subtree buffer gets its own root_dir"
     )
-    t.raw_eq(
-      shim.g.aosp_nav.scope,
-      "packages/modules/Conn",
-      "statusline still shows the pinned scope"
+    t.falsy(
+      opts.project_name(root_dir_a) == opts.project_name(root_dir_b),
+      "each (checkout, module_root) pair gets its own -data suffix"
     )
   end)
 
-  -- cross-scope isolation: a pick made in one window must never drive
-  -- another window's injection (the 0.4.1 bug: one global module list)
   t.it("builds a Wifi-style subtree fixture", function()
     mkdirs(AOSP .. "/packages/modules/Wifi/.git")
     mkdirs(AOSP .. "/packages/modules/Wifi/framework/java/com/example/wifi")
@@ -2536,7 +2541,7 @@ t.describe("E2E: window scope + live source-path sync", function()
     shim.shim.reset_stat_cache()
   end)
 
-  t.it("module picks are per window scope (no bleed between subtrees)", function()
+  t.it("module picks are per module_root (no bleed between subtrees)", function()
     local store = aosp_nav._store()
     local sel = require("aosp-nav.java.module_selection")
     -- legacy global pick (pre-per-scope state): only the Conn entry is in scope
@@ -2545,24 +2550,22 @@ t.describe("E2E: window scope + live source-path sync", function()
       st.source_root_modules = { "packages/modules/Conn/framework/java" }
       return st
     end)
-    session._state().sessions[AOSP] = nil
-    aosp_nav._clear_pinned_folders() -- new session: pin to the Conn subtree
+    clear_e2e_sessions()
+    aosp_nav._clear_pinned_folders()
     shim._cwd = AOSP .. "/packages/modules/Conn"
     shim.set_active_file(
       AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java",
       "java"
     )
     shim.fire_filetype("java")
-    local conn = session._state().sessions[AOSP]
+    local conn = sess_for(shim._cwd)
     t.same_list(
       conn.plan.modules,
       { "packages/modules/Conn/framework/java" },
-      "the legacy pick applies to the scope that contains it"
+      "the legacy pick applies to the module_root that contains it"
     )
 
-    -- A Wifi scope is a DIFFERENT session: re-resolve the pin from its own
-    -- cwd/file (the plugin itself would silently ignore a cross-subtree jump).
-    session._state().sessions[AOSP] = nil
+    clear_e2e_sessions()
     aosp_nav._clear_pinned_folders()
     shim._cwd = AOSP .. "/packages/modules/Wifi"
     shim.set_active_file(
@@ -2570,21 +2573,14 @@ t.describe("E2E: window scope + live source-path sync", function()
       "java"
     )
     shim.fire_filetype("java")
-    local wifi = session._state().sessions[AOSP]
+    local wifi = sess_for(shim._cwd)
     t.raw_eq(wifi.folder, AOSP .. "/packages/modules/Wifi")
     for _, m in ipairs(wifi.plan.modules) do
-      t.falsy(
-        m:find("packages/modules/Conn", 1, true),
-        "no Connectivity module in the Wifi plan: " .. m
-      )
+      t.falsy(m:find("packages/modules/Conn", 1, true), "no Connectivity module in the Wifi plan")
     end
-    t.truthy(
-      wifi.source_paths and #wifi.source_paths.rel_paths >= 1,
-      "the Wifi window injects its own source roots"
-    )
+    t.truthy(wifi.source_paths and #wifi.source_paths.rel_paths >= 1)
     t.raw_eq(wifi.source_paths.skipped_outside, 0, "nothing from another scope is pushed")
 
-    -- an explicit Wifi pick does not disturb the Conn pick
     sel.set(
       store,
       AOSP,
@@ -2597,8 +2593,7 @@ t.describe("E2E: window scope + live source-path sync", function()
       "the Conn scope keeps its own pick"
     )
 
-    -- and a new Conn session still uses the Conn pick
-    session._state().sessions[AOSP] = nil
+    clear_e2e_sessions()
     aosp_nav._clear_pinned_folders()
     shim._cwd = AOSP .. "/packages/modules/Conn"
     shim.set_active_file(
@@ -2606,13 +2601,9 @@ t.describe("E2E: window scope + live source-path sync", function()
       "java"
     )
     shim.fire_filetype("java")
-    t.same_list(
-      session._state().sessions[AOSP].plan.modules,
-      { "packages/modules/Conn/framework/java" }
-    )
+    t.same_list(sess_for(shim._cwd).plan.modules, { "packages/modules/Conn/framework/java" })
 
-    -- leave the shared state on another scope for the following cases
-    session._state().sessions[AOSP] = nil
+    clear_e2e_sessions()
     aosp_nav._clear_pinned_folders()
     shim._cwd = "/tmp/aosp-nav-e2e-outside"
     shim.set_active_file(
@@ -2622,19 +2613,17 @@ t.describe("E2E: window scope + live source-path sync", function()
     shim.fire_filetype("java")
   end)
 
-  t.it("a jdt.ls client rooted at the scope receives client-relative sourcePaths", function()
-    -- LazyVim's nvim-jdtls roots the client at the git project (Connectivity)
+  t.it("a jdt.ls client rooted at the module_root receives module-relative sourcePaths", function()
     shim.shim.clients = {}
-    local client = shim.make_jdtls_client(AOSP .. "/packages/modules/Conn")
-    shim._cwd = AOSP .. "/packages/modules/Conn"
-    shim.set_active_file(
-      AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java",
-      "java"
-    )
+    local conn = AOSP .. "/packages/modules/Conn"
+    local client = shim.make_jdtls_client(conn)
+    shim._cwd = conn
+    shim.set_active_file(conn .. "/framework/java/com/example/conn/Conn.java", "java")
+    clear_e2e_sessions()
     shim.fire_filetype("java")
-    local sess = session._state().sessions[AOSP]
+    local sess = sess_for(shim._cwd)
     t.truthy(sess and sess.sp_push, "push state tracked")
-    t.raw_eq(sess.sp_push.client_root, AOSP .. "/packages/modules/Conn")
+    t.raw_eq(sess.sp_push.client_root, conn)
     t.raw_eq(sess.sp_push.mode, "cycle", "first apply to this client runs the ordering cycle")
     local last = nil
     for _, n in ipairs(client.notifications) do
@@ -2643,33 +2632,24 @@ t.describe("E2E: window scope + live source-path sync", function()
       end
     end
     t.truthy(last, "live push delivered")
-    t.same_list(
-      last.sourcePaths,
-      { "framework/java" },
-      "sourcePaths are relative to the CLIENT root (jdt.ls resolves them there)"
-    )
-    t.truthy(
-      last.referencedLibraries and #last.referencedLibraries >= 1,
-      "the jars ride the same push, appended behind the sources"
-    )
-    -- a DIFFERENT session (new nvim instance) roots at frameworks/base:
-    -- re-resolve the pin from that subtree's own cwd/file.
+    t.same_list(last.sourcePaths, { "framework/java" }, "paths are relative to the client root")
+    t.truthy(last.referencedLibraries and #last.referencedLibraries >= 1)
+
+    -- A second client rooted at frameworks/base is a different workspace.
     aosp_nav._clear_pinned_folders()
     shim.shim.clients = {}
-    local client2 = shim.make_jdtls_client(AOSP .. "/frameworks/base")
-    shim._cwd = AOSP .. "/frameworks/base"
-    shim.set_active_file(
-      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
-      "java"
-    )
+    local fb = AOSP .. "/frameworks/base"
+    local client2 = shim.make_jdtls_client(fb)
+    shim._cwd = fb
+    shim.set_active_file(fb .. "/core/java/com/android/internal/util/ArrayUtils.java", "java")
+    clear_e2e_sessions()
     shim.fire_filetype("java")
-    local sess2 = session._state().sessions[AOSP]
+    local sess2 = sess_for(shim._cwd)
     t.raw_eq(sess2.sp_push.mode, "cycle", "first apply to the NEW client cycles too")
-    t.raw_eq(sess2.sp_push.client_root, AOSP .. "/frameworks/base")
-    -- a RE-apply to the same client (e.g. rescan) is a plain single push
-    session._state().sessions[AOSP] = nil
-    session.run_for(AOSP)
-    local sess3 = session._state().sessions[AOSP]
+    t.raw_eq(sess2.sp_push.client_root, fb)
+    clear_e2e_sessions()
+    shim.fire_filetype("java")
+    local sess3 = sess_for(shim._cwd)
     t.raw_eq(sess3.sp_push.mode, "plain", "re-apply to the same client is a plain push")
     local plain_pushes = {}
     for _, n in ipairs(client2.notifications) do
@@ -2677,7 +2657,6 @@ t.describe("E2E: window scope + live source-path sync", function()
         plain_pushes[#plain_pushes + 1] = n.params.settings.java.project
       end
     end
-    -- cycle (2) + plain (1) = 3 total for this client
     t.raw_eq(#plain_pushes, 3, "one cycle + one plain push for the second client")
     t.truthy(plain_pushes[3].referencedLibraries and #plain_pushes[3].referencedLibraries >= 1)
   end)
@@ -2758,8 +2737,13 @@ t.describe("E2E: window scope + live source-path sync", function()
   t.it("a shrunken selection removes the dropped roots server-side (B1)", function()
     local sel = require("aosp-nav.java.module_selection")
     local store = aosp_nav._store()
-    -- v2 record: (pinned scope, client root); both are AOSP in this case.
-    local dir_key = "v2\0" .. pathutil.normalize(AOSP) .. "\0" .. pathutil.normalize(AOSP)
+    -- v3 record: (checkout, module_root, client root); all are AOSP here.
+    local dir_key = "v3\0"
+      .. pathutil.normalize(AOSP)
+      .. "\0"
+      .. pathutil.normalize(AOSP)
+      .. "\0"
+      .. pathutil.normalize(AOSP)
     shim.shim.clients = {}
     sel.set(store, AOSP, AOSP, { "frameworks/base/core/java", "frameworks/base/services/core" })
     local client = shim.make_jdtls_client(AOSP)
@@ -2825,125 +2809,97 @@ t.describe("E2E: window scope + live source-path sync", function()
     sel.set(store, AOSP, AOSP, nil)
   end)
 
-  t.it("a lifted scope switch does not delete the other scope's 137 roots", function()
-    -- Regression fixture for the lgsi lifted workspace: every window scope of
-    -- this checkout shares the same client root (the common ancestor). The
-    -- PRE-EXISTING record is a v1 plain client-root key written by the wide
-    -- scope before the upgrade; the root window must ignore it. If the v2
-    -- composite key were reverted to the old single key, prev_list would be
-    -- the wide scope's 137 roots, stale would become 137, and this test REDs
-    -- on the stale assertion (the 16-root cap only suppresses the removals).
+  t.it("two module_roots and two strict clients never diff against each other", function()
     local channel = require("aosp-nav.java.jdtls_channel")
     local store = aosp_nav._store()
-    local S = session._state()
-    -- A real common ancestor: jdt.ls resolves sourcePaths relative to it and
-    -- root_matches_client() needs it to actually contain AOSP.
-    local lift = "/tmp"
-    local rel_prefix = pathutil.relative(lift, AOSP)
-    local wide_key = pathutil.normalize(lift) -- v1: bare client root
-    local root_key = "v2\0" .. pathutil.normalize(AOSP) .. "\0" .. pathutil.normalize(lift)
-
+    local S = require("aosp-nav.session")._state()
+    local conn = AOSP .. "/packages/modules/Conn"
+    local function v3_key(module_root)
+      return "v3\0" .. AOSP .. "\0" .. module_root .. "\0" .. module_root
+    end
     local function rels(prefix, n)
       local out = {}
       for i = 1, n do
-        out[i] = rel_prefix .. "/" .. prefix .. "/src" .. i
+        out[i] = prefix .. "/src" .. i
       end
       return out
     end
-    local function abs_roots(prefix, n)
+    local function abs_roots(module_root, prefix, n)
       local out = {}
-      for i = 1, n do
-        out[i] = lift .. "/" .. prefix .. "/src" .. i
+      for _, r in ipairs(rels(prefix, n)) do
+        out[#out + 1] = module_root .. "/" .. r
       end
       return out
     end
 
-    S.sessions[AOSP] = nil
-    S.sp_pushed = {}
-    S.sp_pushed_lists = {}
+    clear_e2e_sessions()
+    S.sp_pushed, S.sp_pushed_lists = {}, {}
     shim.shim.clients = {}
     channel._remove_calls = 0
-    local client = shim.make_jdtls_client(lift)
-    client.config.cmd = {} -- no -data: skip the crash probe in this fixture
-    shim.shim.clients = { client }
-    channel.register_workspace(AOSP, lift)
-    local root_rels = rels("root", 43)
+    local client_conn = shim.make_jdtls_client(conn)
+    client_conn.config.cmd = {}
+    local client_root = shim.make_jdtls_client(AOSP)
+    client_root.config.cmd = {}
+    shim.shim.clients = { client_conn, client_root }
     store:update(AOSP, function(st)
-      st.sp_pushed = { [wide_key] = rels("wide", 137) }
+      -- v1/v2 records must be ignored by the v3 prefix.
+      st.sp_pushed = {
+        [conn] = rels("legacy", 137),
+        ["v2\0" .. AOSP .. "\0" .. conn] = rels("legacy2", 137),
+      }
       return st
     end)
 
-    local sess = {
+    local sess_conn = {
+      phase = "ready",
+      folder = conn,
+      module_root = conn,
+      checkout = AOSP,
+      jars = {},
+      source_paths = { abs_paths = abs_roots(conn, "wide", 137), rel_paths = {} },
+    }
+    local sess_root = {
       phase = "ready",
       folder = AOSP,
+      module_root = AOSP,
+      checkout = AOSP,
       jars = {},
-      source_paths = { abs_paths = abs_roots("root", 43), rel_paths = {} },
+      source_paths = { abs_paths = abs_roots(AOSP, "root", 43), rel_paths = {} },
     }
-    -- The start fragment already carried these roots: no initial ordering
-    -- cycle, so any extra push can only come from a heal cascade.
-    client.config.init_options = {
-      settings = { java = { project = { sourcePaths = root_rels } } },
-    }
-    S.sessions[AOSP] = sess
-    session._apply_to_client(AOSP, sess, client)
+    S.sessions[conn] = sess_conn
+    S.sessions[AOSP] = sess_root
+    require("aosp-nav.session")._apply_to_client(AOSP, sess_conn, client_conn)
+    require("aosp-nav.session")._apply_to_client(AOSP, sess_root, client_root)
 
-    local removals = 0
-    for _, r in ipairs(client.requests) do
-      if
-        r.method == "workspace/executeCommand"
-        and r.params.command == "java.project.removeFromSourcePath"
-      then
-        removals = removals + 1
-      end
-    end
-    t.raw_eq(
-      sess.sp_push.stale,
-      0,
-      "a legacy v1 record is NOT a 137-root shrink (this is the mutation canary)"
-    )
-    t.raw_eq(removals, 0, "no removeFromSourcePath command from the legacy record")
-    t.raw_eq(channel._remove_calls, 0, "the removal channel was never entered")
-
-    local pushes = 0
-    for _, n in ipairs(client.notifications) do
-      if n.method == "workspace/didChangeConfiguration" and n.params.settings.java.project then
-        pushes = pushes + 1
-      end
-    end
-    t.raw_eq(sess.sp_push.mode, "plain", "the start fragment already had sources: no cycle")
-    t.raw_eq(pushes, 1, "zero source cycles: no 6 s heal cascade either")
-    t.falsy(client.stopped, "the running jdt.ls is never stopped")
-
-    local st = store:load(AOSP)
-    t.raw_eq(#st.sp_pushed[wide_key], 137, "the legacy v1 key is left untouched")
-    t.raw_eq(#st.sp_pushed[root_key], 43, "the root window writes its own v2 record")
-    S.sessions[AOSP] = nil
+    t.raw_eq(sess_conn.sp_push.stale, 0, "legacy records are not a 137-root shrink")
+    t.raw_eq(sess_root.sp_push.stale, 0, "the second module_root is not a shrink either")
+    t.raw_eq(channel._remove_calls, 0, "no removal command is issued")
+    t.raw_eq(sess_conn.sp_push.mode, "cycle", "a cold client runs its ordering cycle")
+    t.falsy(client_conn.stopped and client_root.stopped, "neither client is stopped")
+    t.raw_eq(#store:load(AOSP).sp_pushed[conn], 137, "the v1 key stays untouched")
+    t.raw_eq(#store:load(AOSP).sp_pushed[v3_key(conn)], 137, "the wide v3 record is written")
+    t.raw_eq(#store:load(AOSP).sp_pushed[v3_key(AOSP)], 43, "the root v3 record is written")
+    clear_e2e_sessions()
   end)
 
-  t.it("a real shrink of 3 roots under one scope still reaches removal", function()
-    -- Counterpart to the v1-key case: a genuine small shrink must NOT be
-    -- swallowed by the composite key or by the 16-root safety cap.
+  t.it("a real shrink of 3 roots under one module_root still reaches removal", function()
     local channel = require("aosp-nav.java.jdtls_channel")
     local store = aosp_nav._store()
-    local S = session._state()
-    local lift = "/tmp" -- a real ancestor of AOSP, as in the lifted workspace
+    local S = require("aosp-nav.session")._state()
     local function abs_roots(prefix, n)
       local out = {}
       for i = 1, n do
-        out[i] = lift .. "/" .. prefix .. "/src" .. i
+        out[i] = AOSP .. "/" .. prefix .. "/src" .. i
       end
       return out
     end
-
-    S.sessions[AOSP] = nil
-    S.sp_pushed = {}
-    S.sp_pushed_lists = {}
+    clear_e2e_sessions()
+    S.sp_pushed, S.sp_pushed_lists = {}, {}
     shim.shim.clients = {}
     channel._remove_calls = 0
-    local client = shim.make_jdtls_client(lift)
+    local client = shim.make_jdtls_client(AOSP)
     client.config.cmd = {}
     shim.shim.clients = { client }
-    channel.register_workspace(AOSP, lift)
     store:update(AOSP, function(st)
       st.sp_pushed = {}
       return st
@@ -2953,20 +2909,21 @@ t.describe("E2E: window scope + live source-path sync", function()
       local sess = {
         phase = "ready",
         folder = AOSP,
+        module_root = AOSP,
+        checkout = AOSP,
         jars = {},
         source_paths = { abs_paths = roots, rel_paths = {} },
       }
       S.sessions[AOSP] = sess
-      session._apply_to_client(AOSP, sess, client)
+      require("aosp-nav.session")._apply_to_client(AOSP, sess, client)
       return sess
     end
 
     apply(abs_roots("small", 3))
     t.raw_eq(channel._remove_calls, 0, "the first push records the three roots")
     local sess = apply(abs_roots("small", 1))
-    t.raw_eq(sess.sp_push.stale, 2, "the same scope's real shrink is still a 2-root diff")
+    t.raw_eq(sess.sp_push.stale, 2, "the same module_root's real shrink is a 2-root diff")
     t.raw_eq(channel._remove_calls, 2, "both dropped roots are removed")
-
     local removals = 0
     for _, r in ipairs(client.requests) do
       if
@@ -2977,9 +2934,9 @@ t.describe("E2E: window scope + live source-path sync", function()
       end
     end
     t.raw_eq(removals, 2, "the removals went over the LSP channel")
-    local root_key = "v2\0" .. pathutil.normalize(AOSP) .. "\0" .. pathutil.normalize(lift)
-    t.raw_eq(#store:load(AOSP).sp_pushed[root_key], 1, "the record now matches the plan")
-    S.sessions[AOSP] = nil
+    local key = "v3\0" .. AOSP .. "\0" .. AOSP .. "\0" .. AOSP
+    t.raw_eq(#store:load(AOSP).sp_pushed[key], 1, "the v3 record now matches the plan")
+    clear_e2e_sessions()
   end)
 
   t.it("adding and removing sourcePaths never stops the jdt.ls JVM", function()
@@ -3009,9 +2966,7 @@ t.describe("E2E: window scope + live source-path sync", function()
     sel.set(store, AOSP, AOSP, nil)
   end)
 
-  t.it("out-of-client-root source roots ride the jars only (jar navigation)", function()
-    -- a client rooted at frameworks/base while the plan covers the Conn
-    -- scope: every Conn root is outside the client root -> jars-only push
+  t.it("a foreign client root never borrows another module_root's push", function()
     shim.shim.clients = {}
     local client = shim.make_jdtls_client(AOSP .. "/frameworks/base")
     shim._cwd = AOSP .. "/packages/modules/Conn"
@@ -3019,24 +2974,34 @@ t.describe("E2E: window scope + live source-path sync", function()
       AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java",
       "java"
     )
+    clear_e2e_sessions()
     shim.fire_filetype("java")
-    local sess = session._state().sessions[AOSP]
-    t.truthy(sess and sess.sp_push)
-    t.raw_eq(sess.sp_push.mode, "jars-only", "nothing client-relative to inject")
-    t.raw_eq(sess.sp_push.skipped, #sess.source_paths.abs_paths, "all roots counted as outside")
+    local sess = sess_for(shim._cwd)
+    t.truthy(sess, "the Conn module_root has a session")
+    t.falsy(sess.sp_push, "but a foreign client cannot claim its apply")
     local last = nil
     for _, n in ipairs(client.notifications) do
       if n.method == "workspace/didChangeConfiguration" and n.params.settings.java.project then
         last = n.params.settings.java.project
       end
     end
-    t.falsy(last.sourcePaths, "no sourcePaths pushed for a foreign client root")
-    t.truthy(last.referencedLibraries and #last.referencedLibraries >= 1)
+    t.falsy(last, "the foreign client received no push at all")
+    t.falsy(sess_for(AOSP .. "/frameworks/base"), "no session was claimed for that root")
   end)
 
   t.it("a jdt.ls restart re-applies the live fragment (warm attach)", function()
     shim.shim.clients = {}
-    local client = shim.make_jdtls_client(AOSP .. "/frameworks/base")
+    shim._cwd = AOSP
+    shim.set_active_file(
+      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
+      "java"
+    )
+    clear_e2e_sessions()
+    shim.fire_filetype("java")
+    local sess = sess_for(shim._cwd)
+    t.truthy(sess and sess.jars, "a settled session owns the module_root")
+
+    local client = shim.make_jdtls_client(AOSP)
     shim.fire_lsp_attach(client)
     local pushes = 0
     for _, n in ipairs(client.notifications) do
@@ -3049,7 +3014,6 @@ t.describe("E2E: window scope + live source-path sync", function()
       end
     end
     t.truthy(pushes >= 1, "warm restart re-pushed referencedLibraries")
-    -- and a second attach of the SAME client does not re-push (guard)
     local before = pushes
     shim.fire_lsp_attach(client)
     local pushes2 = 0
@@ -3111,7 +3075,7 @@ t.describe("E2E: window scope + live source-path sync", function()
     t.truthy(has_wifi, "the Wifi impl jar is injected (gd from frameworks/base can resolve it)")
   end)
 
-  t.it("scope=tree pins jdtls root_dir to the checkout top even from a subtree cwd", function()
+  t.it("scope=tree returns the checkout module_root for in-tree documents", function()
     aosp_nav.set_opts({ kotlin = { enabled = false }, log_level = "debug", scope = "tree" })
     aosp_nav._clear_pinned_folders()
     shim._cwd = AOSP .. "/frameworks/base"
@@ -3123,13 +3087,17 @@ t.describe("E2E: window scope + live source-path sync", function()
     }
     aosp_nav.jdtls_opts(opts)
     local wifi_file = AOSP .. "/packages/modules/Wifi/framework/java/com/example/wifi/Wifi.java"
-    t.raw_eq(opts.root_dir(wifi_file), AOSP, "root_dir is the checkout top, not the cwd subtree")
-    t.raw_eq(opts.root_dir(AOSP .. "/frameworks/base/core/java/x.java"), AOSP, "and stays pinned")
+    t.raw_eq(opts.root_dir(wifi_file), AOSP, "in-tree file gets the checkout top")
+    t.raw_eq(
+      opts.root_dir(AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java"),
+      AOSP,
+      "and so does its sibling"
+    )
   end)
 
   t.it("scope=tree does not leak into the next session when the option is cleared", function()
     aosp_nav.set_opts({ kotlin = { enabled = false }, log_level = "debug", scope = "auto" })
-    session._state().sessions[AOSP] = nil
+    clear_e2e_sessions()
     aosp_nav._clear_pinned_folders()
     shim.shim.clients = {}
     shim._cwd = AOSP .. "/frameworks/base"
@@ -3138,22 +3106,11 @@ t.describe("E2E: window scope + live source-path sync", function()
       "java"
     )
     shim.fire_filetype("java")
-    local sess = session._state().sessions[AOSP]
+    local sess = sess_for(shim._cwd)
     t.truthy(sess)
-    t.raw_eq(sess.folder, AOSP .. "/frameworks/base", "auto scope follows cwd again")
+    t.raw_eq(sess.folder, AOSP .. "/frameworks/base", "auto scope follows the nearest .git")
     t.falsy(sess.seeded_defaults, "a subtree window does not seed root defaults")
   end)
-end)
-
--- ---------------------------------------------------------------------------
--- AOSP root window (the VS Code "workspace folder = AOSP" setup): start-time
--- settings must survive an invalid jar cache, and the jdt.ls client must be
--- rooted at the window so java.project.sourcePaths resolve.
--- ---------------------------------------------------------------------------
-
-t.describe("E2E: AOSP root window start fragment", function()
-  local session = require("aosp-nav.session")
-  local aosp_nav = require("aosp-nav")
 
   t.it("autobuild is off for the root window and more than 100 sourcePaths", function()
     t.truthy(session._autobuild_off_for(AOSP, AOSP))
@@ -3369,12 +3326,13 @@ t.describe("E2E: AOSP root window start fragment", function()
     t.truthy(session.start_only_settings(AOSP), "start-only fragment stays available")
   end)
 
-  t.it("jdtls_opts pins the client root once and keeps it across cwd/file changes", function()
+  t.it("jdtls_opts resolves root_dir from the buffer and cwd, not a session pin", function()
     shim._cwd = AOSP
     shim.set_active_file(
-      AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java",
+      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
       "java"
     )
+    local conn_file = AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java"
     local opts = {
       -- LazyVim's default: nearest .git below the checkout top
       root_dir = function()
@@ -3383,7 +3341,6 @@ t.describe("E2E: AOSP root window start fragment", function()
       settings = { java = {} },
     }
     aosp_nav.jdtls_opts(opts)
-    local conn_file = AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java"
     t.raw_eq(
       opts.root_dir(conn_file),
       AOSP,
@@ -3399,19 +3356,16 @@ t.describe("E2E: AOSP root window start fragment", function()
       init.java.project and init.java.project.sourcePaths,
       "sourcePaths are already there when the invisible project is created"
     )
-    -- once pinned, an explicit :cd into the module does NOT move the client
-    -- root — a second root_dir would start a second -Xmx8G jdt.ls.
+    -- A :cd into the module is now a legitimate second workspace.
     shim._cwd = AOSP .. "/packages/modules/Conn"
     t.raw_eq(
       opts.root_dir(conn_file),
-      AOSP,
-      "root_dir stays pinned to the first resolution despite :cd"
+      AOSP .. "/packages/modules/Conn",
+      ":cd gets its own root_dir"
     )
-    -- ... and opening a file in another subtree still returns the same root
+    -- A file in another subtree gets ITS nearest .git project, not the cwd.
     local fw_file = AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java"
-    t.raw_eq(opts.root_dir(fw_file), AOSP, "root_dir stays pinned for a cross-subtree file")
-    -- non-AOSP files keep the host's own resolution (the pinned AOSP scope is
-    -- not applied to standalone projects)
+    t.raw_eq(opts.root_dir(fw_file), AOSP .. "/frameworks/base", "no cross-subtree pinning")
     t.raw_eq(
       opts.root_dir("/tmp/aosp-nav-e2e-plain/Foo.java"),
       AOSP .. "/packages/modules/Conn",
@@ -3455,46 +3409,39 @@ t.describe("E2E: AOSP root window start fragment", function()
     end
   end)
 
-  t.it("pinned root_dir never supersedes a client (no second JVM)", function()
+  t.it("two strict clients coexist without a supersede (no second JVM steal)", function()
     local gate = require("aosp-nav.java.client_gate")
     gate._reset()
-    -- First resolution in this session pins the root to the Wifi subtree.
-    local old = shim.make_jdtls_client(AOSP .. "/packages/modules/Wifi")
-    gate.note({ root_dir = AOSP .. "/packages/modules/Wifi", kind = "aosp", id = old.id })
-    shim._cwd = AOSP .. "/packages/modules/Wifi"
-    shim.set_active_file(
-      AOSP .. "/packages/modules/Wifi/framework/java/com/example/wifi/Wifi.java",
-      "java"
-    )
+    local conn = AOSP .. "/packages/modules/Conn"
+    local old = shim.make_jdtls_client(conn)
+    gate.note({ root_dir = conn, kind = "aosp", id = old.id })
+    shim._cwd = conn
+    shim.set_active_file(conn .. "/framework/java/com/example/conn/Conn.java", "java")
     local opts = {
       root_dir = function()
-        return AOSP .. "/packages/modules/Wifi"
+        return conn
       end,
       settings = { java = {} },
     }
     aosp_nav.jdtls_opts(opts)
-    local conn_file = AOSP .. "/packages/modules/Conn/framework/java/com/example/conn/Conn.java"
-    -- Opening a Connectivity file must keep the SAME root — no supersede, no
-    -- stop_active. The pin makes the "switch" question disappear entirely.
-    t.raw_eq(
-      opts.root_dir(conn_file),
-      AOSP .. "/packages/modules/Wifi",
-      "cross-subtree file keeps the pinned root, so no second client starts"
+    t.raw_eq(opts.root_dir(conn .. "/framework/java/com/example/conn/Conn.java"), conn)
+    shim._cwd = AOSP
+    shim.set_active_file(
+      AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
+      "java"
     )
-    t.falsy(gate.is_superseded(old.id), "the active client is never retired by root_dir")
-    -- non-AOSP files still keep the host's own resolution
+    t.raw_eq(
+      opts.root_dir(
+        shim._cwd .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java"
+      ),
+      AOSP
+    )
+    t.falsy(gate.is_superseded(old.id), "root_dir never retires an attached client")
     local plain = shim.make_jdtls_client("/tmp/plain")
     t.falsy(gate.is_superseded(plain.id), "external clients are never touched")
     gate._reset()
   end)
-end)
 
--- ---------------------------------------------------------------------------
--- session error recovery (0.3.2): a scan that dies before reaching "ready"
--- must leave a terminal phase, and the next trigger must be able to retry.
--- ---------------------------------------------------------------------------
-
-t.describe("E2E: session error recovery", function()
   t.it("a failed scan normalizes to failed and the next run recovers", function()
     local session = require("aosp-nav.session")
     local aosp_nav = require("aosp-nav")
@@ -3630,9 +3577,13 @@ t.describe("E2E: stale jdt.ls JVM reaped before start", function()
     local hash = require("aosp-nav.infra.hash")
     local NUL = string.char(0)
     local proj = AOSP:match("([^/]+)/?$")
-    -- aosp-nav wraps project_name with the checkout hash, so the reaper
-    -- targets .../<proj>-<hash>/workspace (not the bare .../<proj>/workspace)
-    local workspace = "/home/u/.cache/nvim/jdtls/" .. proj .. "-" .. hash.djb2(AOSP) .. "/workspace"
+    -- aosp-nav wraps project_name with the (checkout, module_root) hash, so
+    -- the reaper targets .../<proj>-<hash>/workspace.
+    local workspace = "/home/u/.cache/nvim/jdtls/"
+      .. proj
+      .. "-"
+      .. hash.djb2(AOSP .. "\0" .. AOSP)
+      .. "/workspace"
     local orphan_pid = 424242
     local signalled = {}
     local procs = {
@@ -3793,12 +3744,13 @@ end)
 -- wraps project_name in jdtls_opts; here we exercise the full naming path.
 -- ---------------------------------------------------------------------------
 t.describe("E2E: checkout-scoped jdtls project name", function()
-  local AOSP2 = "/tmp/aosp-nav-e2e-tree-qcom"
+  local AOSP2 = "/tmp/aosp-nav-e2e-tree-other"
   local function make_tree(root)
     os.execute("rm -rf " .. root)
     mkdirs(root .. "/out/soong/.intermediates")
     mkdirs(root .. "/packages/modules/Connectivity/framework/java/com/example/conn")
     touch(root .. "/packages/modules/Connectivity/framework/java/com/example/conn/Conn.java")
+    mkdirs(root .. "/frameworks/base/core/java/com/example")
   end
 
   t.it("same-named subtree in two checkouts gets a different -data dir", function()
@@ -3830,11 +3782,31 @@ t.describe("E2E: checkout-scoped jdtls project name", function()
     -- both leaf names are "Connectivity" without the plugin's suffix
     t.truthy(n1:match("^Connectivity%-"), "checkout 1 name carries hash suffix")
     t.truthy(n2:match("^Connectivity%-"), "checkout 2 name carries hash suffix")
-    t.raw_eq(n1, "Connectivity-" .. hash.djb2(AOSP), "name 1 uses checkout 1 root hash")
-    t.raw_eq(n2, "Connectivity-" .. hash.djb2(AOSP2), "name 2 uses checkout 2 root hash")
+    t.raw_eq(
+      n1,
+      "Connectivity-" .. hash.djb2(AOSP .. "\0" .. scope1),
+      "name 1 hashes the (checkout, module_root) pair"
+    )
+    t.raw_eq(
+      n2,
+      "Connectivity-" .. hash.djb2(AOSP2 .. "\0" .. scope2),
+      "name 2 hashes its own pair"
+    )
     t.truthy(d1 ~= d2, "two checkouts never share one -data dir")
-    t.raw_eq(d1, "/home/u/.cache/nvim/jdtls/Connectivity-" .. hash.djb2(AOSP) .. "/workspace")
-    t.raw_eq(d2, "/home/u/.cache/nvim/jdtls/Connectivity-" .. hash.djb2(AOSP2) .. "/workspace")
+    t.raw_eq(
+      d1,
+      "/home/u/.cache/nvim/jdtls/Connectivity-" .. hash.djb2(AOSP .. "\0" .. scope1) .. "/workspace"
+    )
+    t.raw_eq(
+      d2,
+      "/home/u/.cache/nvim/jdtls/Connectivity-"
+        .. hash.djb2(AOSP2 .. "\0" .. scope2)
+        .. "/workspace"
+    )
+    -- The pair is injective in BOTH coordinates: two module_roots of the same
+    -- checkout must not share a -data dir either.
+    local n1b, d1b = project_name_for(AOSP, AOSP .. "/frameworks/base")
+    t.truthy(n1 ~= n1b and d1 ~= d1b, "one checkout, two module_roots, two -data dirs")
   end)
 
   t.it("non-AOSP project keeps its original project name and -data dir", function()
@@ -3895,7 +3867,11 @@ t.describe("E2E: checkout-scoped jdtls project name", function()
     aosp_nav.jdtls_opts(opts)
     aosp_nav.jdtls_opts(opts) -- lazy.nvim spec + direct hook can both call it
     local name = opts.project_name(AOSP)
-    t.raw_eq(name, AOSP:match("([^/]+)/?$") .. "-" .. hash.djb2(AOSP), "hash appended exactly once")
+    t.raw_eq(
+      name,
+      AOSP:match("([^/]+)/?$") .. "-" .. hash.djb2(AOSP .. "\0" .. AOSP),
+      "hash appended exactly once"
+    )
   end)
 end)
 
@@ -4494,7 +4470,9 @@ t.describe("E2E: source-only mode (no out)", function()
   t.it("opening a .kt file triggers the deferred ktlsp bootstrap", function()
     local old_cf = enter_no_out()
     local S = session._state()
-    aosp_nav.set_opts({ kotlin = { enabled = true }, log_level = "debug" })
+    -- An unbuilt tree has no build marker; pin the checkout explicitly so the
+    -- two-level resolver can still name the module_root for this buffer.
+    aosp_nav.set_opts({ android_root = AOSP, kotlin = { enabled = true }, log_level = "debug" })
     local kotlin = require("aosp-nav.kotlin.channel")
     local real_bootstrap = kotlin.ensure_bootstrap
     local calls = 0
@@ -4505,13 +4483,14 @@ t.describe("E2E: source-only mode (no out)", function()
     S.deps.current_file = old_cf
     t.raw_eq(calls, 0, "still offline before a Kotlin buffer")
 
-    shim.set_active_file(
-      AOSP .. "/frameworks/base/core/java/com/android/internal/util/Sample.kt",
-      "kotlin"
-    )
+    shim._cwd = AOSP
+    local kt = AOSP .. "/frameworks/base/core/java/com/android/internal/util/Sample.kt"
+    touch(kt)
+    shim.set_active_file(kt, "kotlin")
     shim.fire_filetype("kotlin")
     kotlin.ensure_bootstrap = real_bootstrap
     t.raw_eq(calls, 1, "the first Kotlin buffer triggers the download")
+    aosp_nav.set_opts({ android_root = nil, kotlin = { enabled = false }, log_level = "debug" })
   end)
 
   t.it("a degraded push keeps the classpath, the cycle token and the crash counter", function()
@@ -4719,7 +4698,7 @@ t.describe("E2E: generated-source modules keep AIDL implementation jars", functi
     shim._cwd = scope
     shim.set_active_file(scope .. "/src/android/net/ConnectivityService.java", "java")
     shim.fire_filetype("java")
-    local sess = session._state().sessions[AOSP]
+    local sess = sess_for(shim._cwd)
     t.truthy(sess and sess.phase == "ready", "a built subtree reaches the ready phase")
     t.raw_eq(sess.folder, scope, "the Connectivity-style subtree is the window scope")
 
@@ -4743,7 +4722,7 @@ t.describe("E2E: generated-source modules keep AIDL implementation jars", functi
     end
     t.truthy(has_src, "ConnectivityService.java still resolves to source, not the jar")
 
-    local settings = aosp_nav.jdtls_settings(AOSP)
+    local settings = aosp_nav.jdtls_settings(scope)
     local has_start = false
     for _, j in ipairs(settings and settings.project and settings.project.referencedLibraries or {}) do
       if j:find(combined_rel, 1, true) then
