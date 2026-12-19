@@ -99,6 +99,24 @@ function M.wrap(base, deps)
       settings_pending = okp and p == true
     end
 
+    -- Layer the ready derived fragment onto EVERY settings shape immediately
+    -- before initialize. `jdtls_opts` bakes a START-ONLY fragment into the
+    -- config at plugin-load time (LazyVim caches opts.settings.java); that
+    -- fragment has no referencedLibraries and, for an aggregate scope, no
+    -- sourcePaths either (start_only_settings skips the java-roots BFS).
+    -- Re-reading the fragment here — as late as possible — is the only point
+    -- that also heals a jdt.ls client that starts AFTER the scan already
+    -- wrote the fragment: on that path settings_pending is false so the old
+    -- code called base()/start_now() without ever applying the full fragment,
+    -- leaving the client with stale start-only settings and no live push.
+    -- apply_settings is a no-op while the fragment is still nil, so calling
+    -- it on every start cannot hurt a genuinely cold scope.
+    local function apply_ready(config)
+      if type(deps.apply_settings) == "function" then
+        pcall(deps.apply_settings, config)
+      end
+    end
+
     -- The pending entry stays until the ACTUAL start, so FileType events
     -- arriving while we wait for the derived settings still coalesce.
     local function start_now(e)
@@ -106,6 +124,7 @@ function M.wrap(base, deps)
         return
       end
       pending[folder] = nil
+      apply_ready(e.config)
       local args = e.extra or { n = 0 }
       e.base(e.config, unpack(args, 1, args.n))
     end
@@ -120,11 +139,9 @@ function M.wrap(base, deps)
           return
         end
         done = true
-        -- Layer the derived fragment onto EVERY settings shape before
-        -- initialize; the live push is only a fallback from here on.
-        if type(deps.apply_settings) == "function" then
-          pcall(deps.apply_settings, e.config)
-        end
+        -- start_now layers the derived fragment onto every settings shape
+        -- right before initialize; the live push is only a fallback from
+        -- here on.
         start_now(e)
       end
       -- A failed / never-started scan must not hold jdt.ls forever: start
@@ -137,6 +154,7 @@ function M.wrap(base, deps)
 
     if not cold and not settings_pending then
       M.inject(config, patterns)
+      apply_ready(config)
       return base(config, ...)
     end
 

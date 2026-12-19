@@ -412,6 +412,77 @@ t.describe("guard_attach.wrap", function()
     t.eq(started, 1)
   end)
 
+  -- Regression: a jdt.ls client that starts AFTER the async scan already
+  -- wrote the fragment (warm restart, late attach, cached opts.settings.java
+  -- reused by LazyVim). settings_pending() is false because ready_settings()
+  -- now finds the fragment on disk, but the config still carries the START-ONLY
+  -- fragment baked in at plugin-load time. Without re-applying at start time
+  -- the client gets no referencedLibraries / sourcePaths and the live push
+  -- (ServiceReady-gated) may never deliver — gd then finds nothing.
+  t.it("a late client with a stale start-only config is upgraded before initialize", function()
+    attach._reset()
+    local store = warm_store()
+    local opts = {}
+    local full = {
+      project = {
+        sourcePaths = { "frameworks/base/core/java" },
+        referencedLibraries = { "/a.jar", "/b.jar" },
+      },
+    }
+    local applied, started = 0, nil
+    local d = deps_for(store, opts)
+    d.settings_pending = function()
+      return false -- fragment already on disk when this client attaches
+    end
+    d.apply_settings = function(config)
+      applied = applied + 1
+      config.settings.java.project = full.project
+      config.init_options = { settings = { java = { project = full.project } } }
+    end
+    local wrapped = attach.wrap(function(config)
+      started = config
+    end, d)
+    -- config.settings.java carries only the start-only fragment (no project)
+    local config = {
+      root_dir = ROOT,
+      settings = { java = { import = { exclusions = { "**/out/**" } } } },
+    }
+    wrapped(config)
+    t.raw_eq(started, config, "the config is started synchronously on the warm path")
+    t.eq(applied, 1, "the ready fragment is layered on even though settings were not pending")
+    t.same_list(started.settings.java.project.sourcePaths, full.project.sourcePaths)
+    t.eq(#started.init_options.settings.java.project.referencedLibraries, 2)
+    t.truthy(
+      contains(started.settings.java.import.exclusions, "**/out/**"),
+      "start-only exclusions survive the merge"
+    )
+  end)
+
+  t.it("a deferred start applies the ready fragment even without a settings wait", function()
+    attach._reset()
+    local store = fake_store() -- guard exclusions COLD -> deferred path
+    local opts = {}
+    local full = { project = { referencedLibraries = { "/c.jar" } } }
+    local applied, started = 0, nil
+    local d = deps_for(store, opts)
+    d.settings_pending = function()
+      return false -- derived fragment ready, but guard scan must still run
+    end
+    d.apply_settings = function(config)
+      applied = applied + 1
+      config.settings.java.project = full.project
+    end
+    local wrapped = attach.wrap(function(config)
+      started = config
+    end, d)
+    local config = { root_dir = ROOT, settings = { java = {} } }
+    wrapped(config)
+    t.eq(started, nil, "start waits for the cold guard scan")
+    opts.pending(true, { ROOT .. "/new" }, true)
+    t.eq(applied, 1, "start_now layers the ready fragment before initialize")
+    t.same_list(started.settings.java.project.referencedLibraries, full.project.referencedLibraries)
+  end)
+
   t.it("cold scan failure still starts jdt.ls (no exclusions)", function()
     guard._reset_session_flags()
     local store = fake_store()
