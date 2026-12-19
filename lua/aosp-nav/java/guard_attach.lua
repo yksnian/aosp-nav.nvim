@@ -29,6 +29,27 @@ local function contains(list, value)
   return false
 end
 
+---The buffer that triggered the current start_or_attach call, captured
+---SYNCHRONOUSLY. A deferred start must not fall back to nvim-jdtls' own
+---`vim.api.nvim_get_current_buf()` at the later instant: the async scan can
+---take tens of seconds, during which the user opens/switches buffers. When
+---that happens nvim-jdtls attaches the client to the wrong (or a special)
+---buffer, leaving the file the user is editing with NO client at all — gd
+---then reports "not supported by any server activated for this buffer"
+---even though the classpath was delivered correctly. Pure-Lua safe: the
+---unit suite has no vim global.
+---@return number|nil
+local function current_buffer()
+  if vim == nil or vim.api == nil or type(vim.api.nvim_get_current_buf) ~= "function" then
+    return nil
+  end
+  local ok, buf = pcall(vim.api.nvim_get_current_buf)
+  if ok and type(buf) == "number" then
+    return buf
+  end
+  return nil
+end
+
 ---Put the stored patterns into every table jdt.ls may read at initialize.
 ---Both `config.init_options.settings` and `config.jdtls.init_options.settings`
 ---are filled because LazyVim's extend_or_override can leave either shape.
@@ -86,6 +107,8 @@ function M.wrap(base, deps)
     if type(folder) ~= "string" or folder == "" then
       return base(config, ...)
     end
+    -- Capture the originating buffer BEFORE any defer. See current_buffer().
+    local bufnr = current_buffer()
     local ok, aosp = pcall(deps.is_aosp, folder)
     if not ok or not aosp then
       -- Standalone Java project: zero plugin work, zero forked processes.
@@ -126,7 +149,27 @@ function M.wrap(base, deps)
       pending[folder] = nil
       apply_ready(e.config)
       local args = e.extra or { n = 0 }
-      e.base(e.config, unpack(args, 1, args.n))
+      local n = args.n or 0
+      if e.bufnr ~= nil then
+        -- nvim-jdtls.start_or_attach(config, opts, start_opts) forwards
+        -- start_opts.bufnr to vim.lsp.start. Pinning it here keeps the client
+        -- attached to the file that triggered FileType, even when the start
+        -- was deferred past a buffer switch. An explicit caller start_opts
+        -- with a bufnr always wins; otherwise copy it so a caller-owned table
+        -- is never mutated.
+        local start_opts = n >= 2 and type(args[2]) == "table" and args[2] or {}
+        if type(start_opts.bufnr) ~= "number" then
+          local copy = {}
+          for k, v in pairs(start_opts) do
+            copy[k] = v
+          end
+          copy.bufnr = e.bufnr
+          start_opts = copy
+        end
+        args[2] = start_opts
+        n = n < 2 and 2 or n
+      end
+      e.base(e.config, unpack(args, 1, n))
     end
 
     local function launch(e)
@@ -165,11 +208,15 @@ function M.wrap(base, deps)
     local extra = { n = select("#", ...), ... }
     local entry = pending[folder]
     if entry then
+      -- Most recent config wins (it is the buffer the user is looking at
+      -- when the scan completes); its buffer must win too, or start_now
+      -- would attach the client to a stale buffer.
       entry.config = config
       entry.extra = extra
+      entry.bufnr = bufnr
       return nil
     end
-    entry = { config = config, extra = extra, base = base, deps = deps }
+    entry = { config = config, extra = extra, base = base, deps = deps, bufnr = bufnr }
     pending[folder] = entry
     local function finish(found, pats)
       local e = pending[folder]

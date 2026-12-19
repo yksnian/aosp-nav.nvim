@@ -495,6 +495,86 @@ t.describe("guard_attach.wrap", function()
     opts.pending(false, {}, false)
     t.eq(started, 1, "a broken scanner must never leave the user without jdt.ls")
   end)
+
+  -- Regression: a deferred start used to call nvim-jdtls.start_or_attach with
+  -- no start_opts, so the client attached to whatever buffer was current AFTER
+  -- the async scan. A buffer switch during the scan (a picker, a second file
+  -- in the same aggregate) left the file the user was editing with NO client:
+  -- vim.lsp.buf.definition then warned "not supported by any server activated
+  -- for this buffer" and gd was a silent no-op despite a full classpath.
+  t.it("a deferred start pins the buffer that triggered FileType", function()
+    attach._reset()
+    guard._reset_session_flags()
+    local saved_vim = rawget(_G, "vim")
+    local current = 42
+    local get_buf = function()
+      return current
+    end
+    _G.vim = { api = { nvim_get_current_buf = get_buf } }
+
+    local store = fake_store()
+    local opts = {}
+    local started_with = nil
+    local wrapped = attach.wrap(function(config, o, start_opts)
+      started_with = { opts = o, start_opts = start_opts }
+    end, deps_for(store, opts))
+    wrapped({ root_dir = ROOT, settings = { java = {} } })
+    current = 99 -- the user switched buffers while the scan ran
+    opts.pending(true, {}, true)
+    _G.vim = saved_vim
+
+    t.truthy(started_with, "the client still started")
+    t.eq(type(started_with.start_opts), "table")
+    t.raw_eq(started_with.start_opts.bufnr, 42, "the originating buffer is pinned")
+  end)
+
+  t.it("an explicit caller start_opts.bufnr wins over the captured buffer", function()
+    attach._reset()
+    guard._reset_session_flags()
+    local saved_vim = rawget(_G, "vim")
+    local get_buf = function()
+      return 42
+    end
+    _G.vim = { api = { nvim_get_current_buf = get_buf } }
+
+    local store = fake_store()
+    local opts = {}
+    local started_with = nil
+    local wrapped = attach.wrap(function(config, o, start_opts)
+      started_with = start_opts
+    end, deps_for(store, opts))
+    wrapped({ root_dir = ROOT, settings = { java = {} } }, nil, { bufnr = 7, reuse = true })
+    opts.pending(true, {}, true)
+    _G.vim = saved_vim
+
+    t.raw_eq(started_with.bufnr, 7, "the caller's explicit buffer is preserved")
+    t.raw_eq(started_with.reuse, true, "other caller start_opts fields survive the copy")
+  end)
+
+  t.it("coalesced FileType events pin the most recent buffer", function()
+    attach._reset()
+    guard._reset_session_flags()
+    local saved_vim = rawget(_G, "vim")
+    local current = 42
+    local get_buf = function()
+      return current
+    end
+    _G.vim = { api = { nvim_get_current_buf = get_buf } }
+
+    local store = fake_store()
+    local opts = {}
+    local started_with = nil
+    local wrapped = attach.wrap(function(config, o, start_opts)
+      started_with = start_opts
+    end, deps_for(store, opts))
+    wrapped({ root_dir = ROOT, settings = { java = {} } })
+    current = 77
+    wrapped({ root_dir = ROOT, settings = { java = {} } })
+    opts.pending(true, {}, true)
+    _G.vim = saved_vim
+
+    t.raw_eq(started_with.bufnr, 77, "the latest buffer wins alongside the latest config")
+  end)
 end)
 
 t.describe("guard_attach.prewarm_index", function()
