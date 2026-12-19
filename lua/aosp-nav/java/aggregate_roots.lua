@@ -216,11 +216,48 @@ function M.canonical_rel(abs, base, io_)
     end
     local ok_base, real_base = pcall(canon, base)
     if ok_base and type(real_base) == "string" and real_base ~= "" then
-      local both_rel = pathutil.relative(pathutil.normalize(real_base), real_abs)
+      real_base = pathutil.normalize(real_base)
+      local both_rel = pathutil.relative(real_base, real_abs)
       -- A degenerate realpath (a fake, or a broken symlink chain) can map
       -- both sides to one directory; that is not evidence of containment.
       if both_rel ~= nil and both_rel ~= "" then
         return both_rel
+      end
+      -- Alias form of the root, canonical form of the base. A module symlink
+      -- can escape the aggregate, so realpath(abs) lands outside the client
+      -- root while the ALIAS path abs is still inside it. Neither lexical
+      -- nor both-canonical relativizing sees that containment. Walk abs'
+      -- ancestors and accept the first one that canonicalizes to the BASE
+      -- itself (not merely to something below it): that ancestor is the alias
+      -- of the client root and the tail is a real source root jdt.ls resolves
+      -- against its own root. Requiring a proper ancestor with a DISTINCT
+      -- canonical form keeps a degenerate realpath (and a genuinely outside
+      -- module) from being accepted.
+      if rel == nil then
+        local ancestor = abs
+        while ancestor ~= "/" and ancestor ~= "." and ancestor ~= "" do
+          local ok_ancestor, real_ancestor = pcall(canon, ancestor)
+          if
+            ok_ancestor
+            and type(real_ancestor) == "string"
+            and real_ancestor ~= ""
+            and pathutil.normalize(real_ancestor) == real_base
+            and real_ancestor ~= real_abs
+          then
+            local tail = abs:sub(#ancestor + 1)
+            if tail:sub(1, 1) == "/" then
+              tail = tail:sub(2)
+            end
+            if tail ~= "" then
+              return tail
+            end
+          end
+          local parent = pathutil.parent(ancestor)
+          if parent == nil or parent == ancestor then
+            break
+          end
+          ancestor = parent
+        end
       end
     end
   end

@@ -26,6 +26,24 @@ local D -- deps (init)
 local function current_root()
   local cfg = D.cfg()
   if cfg.android_root then
+    -- A portable android_root fragment (e.g. "google/aosp") is not a usable
+    -- index anchor: get_cfg() canonicalizes it only when realpath() succeeds
+    -- from the current cwd. Opened from elsewhere it stays relative, and
+    -- mi.load_index() would look for <fragment>/out/soong/... under the cwd
+    -- while the session loaded the index from the RESOLVED checkout. Use the
+    -- same checkout anchor the session uses, seeded by the active file when
+    -- available so a cwd outside the checkout still names the right tree.
+    if D.checkout_for then
+      local file = vim.api.nvim_buf_get_name(0)
+      local cwd = vim.fn.getcwd()
+      local resolved = D.checkout_for(file ~= "" and file or cwd)
+      if resolved == nil and file ~= "" then
+        resolved = D.checkout_for(cwd)
+      end
+      if resolved then
+        return resolved
+      end
+    end
     return cfg.android_root
   end
   -- Same cwd fallback as the session triggers and the panel: a coarse

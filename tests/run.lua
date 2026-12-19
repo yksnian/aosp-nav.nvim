@@ -41,6 +41,7 @@ local specs = {
   "spec.android_root_spec",
   "spec.module_root_spec",
   "spec.runtime_wiring_spec",
+  "spec.commands_root_spec",
   "spec.current_file_claim_spec",
   "spec.checkout_spec",
   "spec.aggregate_roots_spec",

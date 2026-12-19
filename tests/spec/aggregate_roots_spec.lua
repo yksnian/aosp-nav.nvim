@@ -3,6 +3,7 @@
 -- and relative-path helpers that do not depend on workspace lifting.
 local t = require("t")
 local agg = require("aosp-nav.java.aggregate_roots")
+local pathutil = require("aosp-nav.util.path")
 
 local ROOT = "/home/user/project/android17"
 local TARGET = ROOT .. "/vendor/bundle"
@@ -294,6 +295,63 @@ t.describe("aggregate_roots: canonical_rel", function()
       agg.canonical_rel(real .. "/service/java", alias, io_),
       "service/java",
       "the index root under the real path is injectable into the aliased client root"
+    )
+  end)
+
+  t.it("injects an alias root whose module symlink escapes a canonical base", function()
+    -- The client root is the canonical aggregate; the index root is recorded
+    -- under the checkout alias and one module link points OUT of the bundle.
+    -- realpath(abs) leaves the window, but an alias ancestor still maps to the
+    -- client root. That root must reach sourcePaths (gd lands on .java).
+    local alias_base = ROOT .. "/google/aosp/vendor/bundle"
+    local real_base = TARGET
+    local link = alias_base .. "/packages/modules/Wifi"
+    local target = ROOT .. "/packages/modules/Wifi"
+    local abs = link .. "/service/java"
+    local io_ = {
+      realpath = function(p)
+        p = pathutil.normalize(p)
+        if p == alias_base then
+          return real_base
+        end
+        if p == link or p:find(link .. "/", 1, true) == 1 then
+          return target .. p:sub(#link + 1)
+        end
+        if p:find(alias_base .. "/", 1, true) == 1 then
+          return real_base .. p:sub(#alias_base + 1)
+        end
+        return p
+      end,
+    }
+    t.raw_eq(
+      agg.canonical_rel(abs, real_base, io_),
+      "packages/modules/Wifi/service/java",
+      "the alias ancestor proves containment even though the module escapes"
+    )
+  end)
+
+  t.it("keeps a checkout-side module outside a canonical client root", function()
+    -- A framework module OUTSIDE the aggregate shares the alias prefix but
+    -- has no ancestor that canonicalizes to the aggregate: still skipped, so
+    -- its types keep navigating through jars.
+    local alias_base = ROOT .. "/google/aosp/vendor/bundle"
+    local real_base = TARGET
+    local io_ = {
+      realpath = function(p)
+        p = pathutil.normalize(p)
+        if p == alias_base then
+          return real_base
+        end
+        if p:find(alias_base .. "/", 1, true) == 1 then
+          return real_base .. p:sub(#alias_base + 1)
+        end
+        return p
+      end,
+    }
+    t.raw_eq(
+      agg.canonical_rel(ROOT .. "/google/aosp/frameworks/base/core/java", real_base, io_),
+      nil,
+      "a real checkout module has no alias ancestor mapping to the aggregate"
     )
   end)
 end)
