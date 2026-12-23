@@ -12,7 +12,7 @@ local SIBLING = ROOT .. "/other/sibling"
 local DOC = AGG .. "/frameworks/base/core/java/android/app/FakeActivity.java"
 
 ---Fake tree for android_root's injected io (is_dir/is_file/list_dir/is_symlink).
----`built` lists the checkouts carrying out/soong/.intermediates.
+---`built` lists the checkouts carrying a real build (intermediates + index).
 local function fake_io(built)
   built = built or { AOSP }
   local dirs, files, entries, symlinks, built_set = {}, {}, {}, {}, {}
@@ -42,6 +42,7 @@ local function fake_io(built)
   files[DOC] = true
   for _, b in ipairs(built) do
     dir(pathutil.join(b, "out/soong/.intermediates"))
+    files[pathutil.join(b, ar.INDEX_PROBE)] = true
   end
 
   local io_ = {
@@ -60,6 +61,7 @@ local function fake_io(built)
     built_set = built_set,
     add_built = function(p)
       dir(pathutil.join(p, "out/soong/.intermediates"))
+      files[pathutil.join(p, ar.INDEX_PROBE)] = true
     end,
   }
   return io_

@@ -5,8 +5,13 @@
 --   OR a .repo directory (repo-managed checkout).
 -- The nearest such ancestor wins, so nested checkouts resolve to the inner one.
 --
--- Fallback signature (trees that ship only build outputs, e.g. a partial
--- sync): soong/make intermediates under out/.
+-- Built-checkout signature: out/soong/.intermediates alone is NOT enough —
+-- AOSP source trees ship test fixtures (e.g. .../test_data/out/soong/.intermediates)
+-- that would otherwise be mistaken for a built checkout. A directory counts
+-- as built only when a strong signal file exists: out/soong/build.ninja,
+-- out/soong/module_bp_java_deps.json, or out/build.ninja (make/kati era).
+-- The older PROBES directories stay as a weak/diagnostic hint and as the
+-- legacy fallback when no `is_file` probe is supplied.
 --
 -- Positive results are memoized per process: after one hit every visited dir
 -- remembers the root, so later switches from the same tree stop at the first
@@ -26,17 +31,24 @@ M.ENVSETUP = "build/envsetup.sh"
 M.SOONG_DIR = "build/soong"
 M.REPO_DIR = ".repo"
 
--- build-output signature (fallback / partial checkouts)
+-- Weak build-output hint (kept for callers that only pass `is_dir`, and for
+-- documentation of the legacy signature). It is NOT sufficient on its own:
+-- test fixtures under AOSP ship a bare out/soong/.intermediates directory.
 M.PROBES = {
   "out/soong/.intermediates",
   "out/.soong/.intermediates",
   "out/target/common/obj/JAVA_LIBRARIES", -- make era
 }
 
--- Strong build-output marker. `module_bp_java_deps.json` is only written by
--- a configured tree, so it distinguishes a real built checkout from a bare
--- source directory under a shared .repo root.
+-- Strong build-output markers. `module_bp_java_deps.json` is only written by
+-- a configured tree and `build.ninja` by an actual build, so together they
+-- distinguish a real built checkout from a bare source directory or a test
+-- fixture under a shared .repo root.
 M.INDEX_PROBE = "out/soong/module_bp_java_deps.json"
+M.NINJA_PROBE = "out/soong/build.ninja"
+M.MAKE_NINJA_PROBE = "out/build.ninja" -- make/kati era
+
+local STRONG_PROBES = { M.INDEX_PROBE, M.NINJA_PROBE, M.MAKE_NINJA_PROBE }
 
 -- Independent memos: the primary signature (.repo / envsetup+soong) is
 -- STRONGER than both the build-output fallback and the built-subtree hint.
@@ -132,11 +144,18 @@ local function memo_hit(seed, memo)
   end
 end
 
----Does this directory look like a built checkout? The index file is the
----strong signal; the older soong/make probes keep partial trees working.
+---Does this directory look like a built checkout? A strong signal file is
+---required when `is_file` is available: `M.PROBES` alone (e.g. a fixture's
+---out/soong/.intermediates) is not proof of a real build. Without `is_file`,
+---keep the legacy directory-only probe for pure-directory callers.
 local function is_built(p, is_dir, is_file)
-  if is_file ~= nil and is_file(pathutil.join(p, M.INDEX_PROBE)) then
-    return true
+  if is_file ~= nil then
+    for _, probe in ipairs(STRONG_PROBES) do
+      if is_file(pathutil.join(p, probe)) then
+        return true
+      end
+    end
+    return false
   end
   for _, probe in ipairs(M.PROBES) do
     if is_dir(pathutil.join(p, probe)) then
@@ -255,12 +274,7 @@ function M.detect_aosp_root(seed, is_dir, is_file)
     return canonical(r)
   end
   r = walk(seed, function(p)
-    for _, probe in ipairs(M.PROBES) do
-      if is_dir(pathutil.join(p, probe)) then
-        return true
-      end
-    end
-    return false
+    return is_built(p, is_dir, is_file)
   end, fallback_memo)
   return canonical(r)
 end

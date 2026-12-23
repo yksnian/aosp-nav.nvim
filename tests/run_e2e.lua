@@ -3751,6 +3751,7 @@ t.describe("E2E: checkout-scoped jdtls project name", function()
   local function make_tree(root)
     os.execute("rm -rf " .. root)
     mkdirs(root .. "/out/soong/.intermediates")
+    touch(root .. "/out/soong/build.ninja")
     mkdirs(root .. "/packages/modules/Connectivity/framework/java/com/example/conn")
     touch(root .. "/packages/modules/Connectivity/framework/java/com/example/conn/Conn.java")
     mkdirs(root .. "/frameworks/base/core/java/com/example")
@@ -4768,6 +4769,7 @@ t.describe("E2E: externally linked vendor ownership", function()
     sh("rm -rf " .. COARSE)
     mkdirs(COARSE .. "/.repo") -- coarse ancestor shared by the built tree
     mkdirs(BUILT .. "/out/soong/.intermediates")
+    touch(BUILT .. "/out/soong/build.ninja")
     mkdirs(MODULE .. "/.git") -- the module's own git project boundary
     touch(MODULE .. "/Android.bp")
     mkdirs(SRC)
@@ -5432,6 +5434,81 @@ t.describe("E2E: cross-project backup jar fallback", function()
     sh("rm -rf " .. donor)
     restore()
   end)
+
+  t.it(
+    "a test_data fixture with bare intermediates does not steal the checkout from fallback",
+    function()
+      local fs = require("aosp-nav.infra.fs")
+      local real = "/tmp/aosp-nav-e2e-fixture-aosp"
+      local fixture = real .. "/tools/asuite/aidegen/test_data"
+      local backup = "/tmp/aosp-nav-e2e-fixture-backup"
+      sh("rm -rf " .. real .. " " .. backup)
+      -- Real AOSP root: .repo + build signature, no out/ (renamed away).
+      mkdirs(real .. "/.repo")
+      mkdirs(real .. "/build/soong")
+      touch(real .. "/build/envsetup.sh")
+      local source = real .. "/packages/modules/Wifi/service/java/com/example/Foo.java"
+      write_file(source, "package com.example; class Foo {}")
+      -- AOSP's own aidegen fixture: bare intermediates + 1 target jar, no strong signal.
+      local fixture_jar = fixture
+        .. "/out/soong/.intermediates/packages/apps/test/test/android_common/test.jar"
+      write_file(fixture_jar)
+      write_file(fixture .. "/project/test.java")
+      -- Backup dir with a manifest and two Soong jars.
+      local backup_base = backup .. "/soong/.intermediates"
+      local b1 = backup_base .. "/frameworks/base/framework/android_common/javac/framework.jar"
+      local b2 = backup_base .. "/libcore/core-oj/android_common/combined/core-oj.jar"
+      write_file(b1)
+      write_file(b2)
+      write_file(
+        backup .. "/manifest.json",
+        json.encode({
+          version = 1,
+          generated_at = "2026-01-01T00:00:00Z",
+          count = 2,
+          digest = "fixture-digest",
+          source_root = "/tmp/aosp-nav-e2e-other-checkout",
+          source_stamp = nil,
+        })
+      )
+      aosp_nav.set_opts({ jar_fallback_dir = backup, log_level = "debug" })
+      shim._cwd = real .. "/packages/modules"
+      shim.set_active_file(source, "java")
+      shim.shim.reset_stat_cache()
+      ar._reset_memo()
+      fallback._reset()
+      aosp_nav._clear_pinned_folders()
+      session._state().sessions[real] = nil
+
+      t.falsy(
+        ar.is_built(fixture, fs.is_dir, fs.is_file),
+        "the fixture's bare intermediates do not mark it built"
+      )
+      t.raw_eq(
+        ar.detect_aosp_root(source, fs.is_dir, fs.is_file),
+        real,
+        "the .repo checkout wins over the fixture"
+      )
+      session.run_for(real)
+      local sess = session._state().sessions[real]
+      t.truthy(sess ~= nil)
+      t.raw_eq(sess.checkout, real, "checkout stays at the real AOSP root")
+      t.raw_eq(sess.phase, "fallback")
+      t.raw_eq(sess.jar_origin, "fallback")
+      t.expect(sess.jars).to_have_same_set({ b1, b2 })
+      t.falsy(
+        sess.jars[1] == fixture_jar or sess.jars[2] == fixture_jar,
+        "the fixture test.jar is not injected"
+      )
+      session._state().sessions[real] = nil
+      aosp_nav.set_opts({ log_level = "debug" })
+      shim.shim.reset_stat_cache()
+      ar._reset_memo()
+      fallback._reset()
+      aosp_nav._clear_pinned_folders()
+      sh("rm -rf " .. real .. " " .. backup)
+    end
+  )
 end)
 
 local failures = t.print_summary()

@@ -47,10 +47,11 @@ t.describe("detect_aosp_root", function()
     ar._reset_memo()
     local root = "/t/partial"
     local dirs = { [path.join(root, "out/soong/.intermediates")] = true }
+    local files = { [path.join(root, ar.NINJA_PROBE)] = true }
     local r = ar.detect_aosp_root(path.join(root, "frameworks/base/x.java"), function(p)
       return dirs[p] == true
-    end, function()
-      return false
+    end, function(p)
+      return files[p] == true
     end)
     t.raw_eq(r, root)
   end)
@@ -58,6 +59,7 @@ t.describe("detect_aosp_root", function()
   t.it("finds the tree root by probe markers from a deep seed", function()
     local root = "/tmp/aosp"
     local deep = path.join(root, "frameworks/base/core/java")
+    -- No is_file probe: legacy directory-only callers keep the old behavior.
     local r = detect_with_dirs({
       path.join(root, "out/soong/.intermediates"),
     }, path.join(deep, "A.java"))
@@ -70,6 +72,42 @@ t.describe("detect_aosp_root", function()
       path.join(root, "out/target/common/obj/JAVA_LIBRARIES"),
     }, path.join(root, "frameworks/base/x.java"))
     t.raw_eq(r, root)
+  end)
+
+  t.it("rejects a bare intermediates directory when is_file is supplied (fixture guard)", function()
+    ar._reset_memo()
+    local root = "/t/fixture"
+    local dirs = { [path.join(root, "out/soong/.intermediates")] = true }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function()
+      return false
+    end
+    t.falsy(ar.is_built(root, is_dir, is_file))
+    t.raw_eq(ar.detect_aosp_root(path.join(root, "project/test.java"), is_dir, is_file), nil)
+  end)
+
+  t.it("does not mistake a nested test_data fixture for a built subtree", function()
+    ar._reset_memo()
+    local root = "/t/aosp"
+    local fixture = path.join(root, "tools/asuite/aidegen/test_data")
+    local dirs = {
+      [path.join(root, ".repo")] = true,
+      [path.join(fixture, "out/soong/.intermediates")] = true,
+    }
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function()
+      return false
+    end
+    t.falsy(ar.is_built(fixture, is_dir, is_file))
+    t.raw_eq(
+      ar.detect_aosp_root(path.join(fixture, "project/test.java"), is_dir, is_file),
+      root,
+      "the .repo checkout wins over the fixture intermediates"
+    )
   end)
 
   t.it("returns nil outside any tree", function()
@@ -95,10 +133,11 @@ t.describe("detect_aosp_root", function()
       [path.join(outer, ".repo")] = true,
       [path.join(aosp, "out/soong/.intermediates")] = true,
     }
+    local files = { [path.join(aosp, ar.INDEX_PROBE)] = true }
     local r = ar.detect_aosp_root(path.join(aosp, "vendor/link/Foo.java"), function(p)
       return dirs[p] == true
-    end, function()
-      return false
+    end, function(p)
+      return files[p] == true
     end)
     t.raw_eq(r, aosp)
   end)
@@ -113,11 +152,15 @@ t.describe("detect_aosp_root", function()
       [path.join(aosp, "out/soong/.intermediates")] = true,
       [path.join(sibling, "out/soong/.intermediates")] = true,
     }
+    local files = {
+      [path.join(aosp, ar.INDEX_PROBE)] = true,
+      [path.join(sibling, ar.INDEX_PROBE)] = true,
+    }
     local is_dir = function(p)
       return dirs[p] == true
     end
-    local is_file = function()
-      return false
+    local is_file = function(p)
+      return files[p] == true
     end
     t.raw_eq(ar.detect_aosp_root(path.join(aosp, "frameworks/base/A.java"), is_dir, is_file), aosp)
     ar._reset_memo()
@@ -145,8 +188,9 @@ t.describe("detect_aosp_root", function()
       [path.join(outer, ".repo")] = true,
       [path.join(inner, "out/soong/.intermediates")] = true,
     }
-    local is_file = function()
-      return false
+    local files = { [path.join(inner, ar.INDEX_PROBE)] = true }
+    local is_file = function(p)
+      return files[p] == true
     end
     t.raw_eq(
       ar.detect_aosp_root(path.join(inner, "a/A.java"), function(p)
@@ -194,11 +238,12 @@ t.describe("detect_aosp_root", function()
       [path.join(root, ".repo")] = true,
       [path.join(aosp, "out/soong/.intermediates")] = true,
     }
+    local files = { [path.join(aosp, ar.INDEX_PROBE)] = true }
     local is_dir = function(p)
       return dirs[p] == true
     end
-    local is_file = function()
-      return false
+    local is_file = function(p)
+      return files[p] == true
     end
     -- First hit from outside the built subtree caches only the primary root.
     t.raw_eq(ar.detect_aosp_root(path.join(root, "outside.java"), is_dir, is_file), root)
@@ -210,7 +255,7 @@ t.describe("detect_aosp_root", function()
     local root = "/t/nested"
     ar._reset_memo()
     local dirs = { [path.join(root, "out/soong/.intermediates")] = true }
-    local files = {}
+    local files = { [path.join(root, ar.NINJA_PROBE)] = true }
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -237,6 +282,59 @@ t.describe("detect_aosp_root", function()
     t.raw_eq(ar.detect_aosp_root("/t/later/a.java", is_dir), nil)
     set["/t/later/out/soong/.intermediates"] = true
     t.raw_eq(ar.detect_aosp_root("/t/later/a.java", is_dir), "/t/later")
+  end)
+end)
+
+t.describe("is_built strong signals", function()
+  local function probe(dirs, files)
+    local is_dir = function(p)
+      return dirs[p] == true
+    end
+    local is_file = function(p)
+      return files[p] == true
+    end
+    return is_dir, is_file
+  end
+
+  t.it("rejects a bare out/soong/.intermediates directory", function()
+    local root = "/t/weak"
+    local is_dir, is_file = probe({ [path.join(root, "out/soong/.intermediates")] = true }, {})
+    t.falsy(ar.is_built(root, is_dir, is_file))
+  end)
+
+  t.it("accepts .intermediates together with out/soong/build.ninja", function()
+    local root = "/t/ninja"
+    local is_dir, is_file = probe(
+      { [path.join(root, "out/soong/.intermediates")] = true },
+      { [path.join(root, ar.NINJA_PROBE)] = true }
+    )
+    t.truthy(ar.is_built(root, is_dir, is_file))
+  end)
+
+  t.it("accepts .intermediates together with out/soong/module_bp_java_deps.json", function()
+    local root = "/t/index"
+    local is_dir, is_file = probe(
+      { [path.join(root, "out/soong/.intermediates")] = true },
+      { [path.join(root, ar.INDEX_PROBE)] = true }
+    )
+    t.truthy(ar.is_built(root, is_dir, is_file))
+  end)
+
+  t.it("accepts make-era JAVA_LIBRARIES together with out/build.ninja", function()
+    local root = "/t/make"
+    local is_dir, is_file = probe(
+      { [path.join(root, "out/target/common/obj/JAVA_LIBRARIES")] = true },
+      { [path.join(root, ar.MAKE_NINJA_PROBE)] = true }
+    )
+    t.truthy(ar.is_built(root, is_dir, is_file))
+  end)
+
+  t.it("keeps the legacy dir-only behavior when is_file is absent", function()
+    local root = "/t/legacy-probe"
+    local is_dir = function(p)
+      return p == path.join(root, "out/soong/.intermediates")
+    end
+    t.truthy(ar.is_built(root, is_dir))
   end)
 end)
 
@@ -332,11 +430,15 @@ t.describe("resolve_root", function()
       [path.join(aosp, "out/soong/.intermediates")] = true,
       [path.join(sibling, "out/soong/.intermediates")] = true,
     }
+    local files = {
+      [path.join(aosp, ar.INDEX_PROBE)] = true,
+      [path.join(sibling, ar.INDEX_PROBE)] = true,
+    }
     local is_dir = function(p)
       return dirs[p] == true
     end
-    local is_file = function()
-      return false
+    local is_file = function(p)
+      return files[p] == true
     end
     t.raw_eq(ar.resolve_root(path.join(sibling, "packages/B.java"), aosp, is_dir, is_file), sibling)
   end)
@@ -400,7 +502,8 @@ t.describe("resolve_root", function()
 end)
 
 t.describe("built_subtrees", function()
-  local function fake_io(entries, dirs, symlinks)
+  local function fake_io(entries, dirs, symlinks, files)
+    files = files or {}
     return {
       list_dir = function(p)
         return entries[p]
@@ -408,8 +511,8 @@ t.describe("built_subtrees", function()
       is_dir = function(p)
         return dirs[p] == true
       end,
-      is_file = function()
-        return false
+      is_file = function(p)
+        return files[p] == true
       end,
       is_symlink = function(p)
         return symlinks[p] == true
@@ -436,7 +539,11 @@ t.describe("built_subtrees", function()
       [path.join(built_a, "out/soong/.intermediates")] = true,
       [path.join(built_b, "out/soong/.intermediates")] = true,
     }
-    local got = ar.built_subtrees(root, fake_io(entries, dirs, {}), 3)
+    local files = {
+      [path.join(built_a, ar.INDEX_PROBE)] = true,
+      [path.join(built_b, ar.INDEX_PROBE)] = true,
+    }
+    local got = ar.built_subtrees(root, fake_io(entries, dirs, {}, files), 3)
     t.raw_eq(#got, 2)
     t.raw_eq(got[1], built_a)
     t.raw_eq(got[2], built_b)
@@ -474,7 +581,8 @@ t.describe("built_subtrees", function()
       [deep] = true,
       [path.join(deep, "out/soong/.intermediates")] = true,
     }
-    t.raw_eq(#ar.built_subtrees(root, fake_io(entries, dirs, {}), 2), 0)
-    t.raw_eq(#ar.built_subtrees(root, fake_io(entries, dirs, {}), 4), 1)
+    local files = { [path.join(deep, ar.INDEX_PROBE)] = true }
+    t.raw_eq(#ar.built_subtrees(root, fake_io(entries, dirs, {}, files), 2), 0)
+    t.raw_eq(#ar.built_subtrees(root, fake_io(entries, dirs, {}, files), 4), 1)
   end)
 end)
