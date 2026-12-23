@@ -59,6 +59,10 @@ _G.vim = shim
 local pathutil = require("aosp-nav.util.path")
 local json = require("aosp-nav.infra.json")
 local aosp_nav = require("aosp-nav")
+-- Lua 5.4 builds may lack os.setenv, so HOME isolation above can be a no-op.
+-- Pin the default backup dir explicitly to keep the real ~/.usr/android_jars
+-- out of E2E assertions (individual fallback tests override it per case).
+require("aosp-nav.config").defaults.jar_fallback_dir = "/tmp/aosp-nav-e2e-no-backup"
 
 -- Two-level roots: sessions are keyed by module_root, so tests must look up
 -- a session through the same root_context the runtime uses.
@@ -5509,6 +5513,70 @@ t.describe("E2E: cross-project backup jar fallback", function()
       sh("rm -rf " .. real .. " " .. backup)
     end
   )
+
+  t.it("FileType on an unbuilt AOSP checkout activates fallback from the backup claim", function()
+    local fs = require("aosp-nav.infra.fs")
+    local checkout = require("aosp-nav.java.checkout")
+    local real = "/tmp/aosp-nav-e2e-claim-aosp"
+    local fixture = real .. "/tools/asuite/aidegen/test_data"
+    local backup = "/tmp/aosp-nav-e2e-claim-backup"
+    sh("rm -rf " .. real .. " " .. backup)
+    mkdirs(real .. "/.repo")
+    mkdirs(real .. "/build/soong")
+    touch(real .. "/build/envsetup.sh")
+    local source = real .. "/packages/modules/Wifi/service/java/com/example/Foo.java"
+    write_file(source, "package com.example; class Foo {}")
+    write_file(
+      fixture .. "/out/soong/.intermediates/packages/apps/test/test/android_common/test.jar"
+    )
+    local backup_base = backup .. "/soong/.intermediates"
+    local b1 = backup_base .. "/frameworks/base/framework/android_common/javac/framework.jar"
+    local b2 = backup_base .. "/libcore/core-oj/android_common/combined/core-oj.jar"
+    write_file(b1)
+    write_file(b2)
+    write_file(
+      backup .. "/manifest.json",
+      json.encode({
+        version = 1,
+        generated_at = "2026-01-01T00:00:00Z",
+        count = 2,
+        digest = "claim-digest",
+        source_root = "/tmp/aosp-nav-e2e-other-checkout",
+        source_stamp = nil,
+      })
+    )
+    -- No explicit android_root: only the configured backup dir enables the claim.
+    aosp_nav.set_opts({ jar_fallback_dir = backup, log_level = "debug" })
+    shim._cwd = real .. "/packages/modules"
+    shim.set_active_file(source, "java")
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    checkout._reset_memo()
+    fallback._reset()
+    aosp_nav._clear_pinned_folders()
+    session._state().sessions[real] = nil
+
+    t.raw_eq(checkout.resolve_anchor(source, shim._cwd, {}, fs.io()), nil, "no default backup here")
+    t.raw_eq(checkout.resolve_anchor(source, shim._cwd, aosp_nav._get_cfg(), fs.io()), real)
+    t.raw_eq(checkout._memo()[real], nil, "the backup claim is not memoized")
+    shim.fire_filetype("java")
+    local ctx = aosp_nav._root_context(source)
+    t.raw_eq(ctx.checkout, real, "root_context claims the unbuilt AOSP root")
+    local sess = session._state().sessions[ctx.module_root or real]
+    t.truthy(sess ~= nil, "FileType started a session")
+    t.raw_eq(sess.phase, "fallback")
+    t.raw_eq(sess.jar_origin, "fallback")
+    t.expect(sess.jars).to_have_same_set({ b1, b2 })
+
+    session._state().sessions[real] = nil
+    aosp_nav.set_opts({ log_level = "debug" })
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    checkout._reset_memo()
+    fallback._reset()
+    aosp_nav._clear_pinned_folders()
+    sh("rm -rf " .. real .. " " .. backup)
+  end)
 end)
 
 local failures = t.print_summary()

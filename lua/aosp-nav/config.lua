@@ -56,6 +56,13 @@ local function default_jar_fallback_dir()
   if vim ~= nil and vim.fn and vim.fn.expand then
     local ok, p = pcall(vim.fn.expand, "~/.usr/android_jars")
     if ok and type(p) == "string" and p ~= "" then
+      -- Some minimal vim.expand shims do not expand a leading "~/".
+      if p:sub(1, 2) == "~/" then
+        local home = os.getenv("HOME")
+        if home then
+          return home .. p:sub(2)
+        end
+      end
       return p
     end
   end

@@ -10,12 +10,21 @@
 -- root (bounded 3 levels, never follows symlinks); exactly one candidate is
 -- the anchor, several are disambiguated by cwd and reported once.
 --
--- Pure: every stat comes from the injected `io` table. Positive answers are
--- memoized per coarse root (the expensive part is the subtree walk); negative
--- answers are never memoized because a checkout can be synced/built later.
+-- When no built subtree exists, a coarse root that carries the AOSP primary
+-- signature (.repo or envsetup.sh + build/soong) may still be claimed if the
+-- configured backup jar directory has a valid manifest and Soong jars. That
+-- lets cross-project fallback work on an unbuilt checkout without requiring
+-- an explicit android_root. This exception is never memoized so removing or
+-- disabling the backup directory is picked up on the next resolution.
+--
+-- Pure: every stat comes from the injected `io` table. Positive built-subtree
+-- answers are memoized per coarse root (the expensive part is the subtree
+-- walk); negative answers are never memoized because a checkout can be
+-- synced/built later.
 
 local pathutil = require("aosp-nav.util.path")
 local ar = require("aosp-nav.android_root")
+local json = require("aosp-nav.infra.json")
 
 local M = {}
 
@@ -143,6 +152,65 @@ local function configured_root(hint, doc_real, cwd, coarse, io_, candidates)
   return pathutil.match_fragment(abs, seeds, io_)
 end
 
+---Backup jar directory from cfg, falling back to config defaults when the
+---key is absent. Explicit false / "" disables the backup claim.
+local function backup_dir_of(cfg)
+  local dir = nil
+  if cfg ~= nil then
+    dir = cfg.jar_fallback_dir
+  end
+  if dir == nil then
+    dir = require("aosp-nav.config").defaults.jar_fallback_dir
+  end
+  if dir == false or type(dir) ~= "string" or dir == "" then
+    return nil
+  end
+  return pathutil.normalize(dir)
+end
+
+---True when the backup jar directory has a valid manifest and Soong jar tree.
+---Mirrors fallback_jars.signature's enablement condition.
+local function valid_backup_dir(dir, io_, is_dir, is_file)
+  local manifest = pathutil.join(dir, "manifest.json")
+  if not is_file(manifest) then
+    return false
+  end
+  if not is_dir(pathutil.join(dir, "soong/.intermediates")) then
+    return false
+  end
+  if type(io_.read_file) == "function" then
+    local text = io_.read_file(manifest)
+    if type(text) ~= "string" or text == "" then
+      return false
+    end
+    local ok, v = pcall(json.decode, text)
+    if not ok or type(v) ~= "table" or type(v.count) ~= "number" or v.count <= 0 then
+      return false
+    end
+  end
+  return true
+end
+
+---Allow claiming a coarse AOSP primary-signature root when no built subtree
+---exists but the configured backup jar directory can supply the classpath.
+local function backup_claim_allowed(coarse, cfg, io_)
+  local dir = backup_dir_of(cfg)
+  if dir == nil then
+    return false
+  end
+  local is_dir = io_.is_dir or function()
+    return false
+  end
+  local is_file = io_.is_file or function()
+    return false
+  end
+  if not valid_backup_dir(dir, io_, is_dir, is_file) then
+    return false
+  end
+  return is_dir(pathutil.join(coarse, ar.REPO_DIR))
+    or (is_file(pathutil.join(coarse, ar.ENVSETUP)) and is_dir(pathutil.join(coarse, ar.SOONG_DIR)))
+end
+
 ---Resolve the checkout anchor for `doc_real` (canonical document path).
 ---
 ---@param doc_real string|nil canonical absolute document path
@@ -199,8 +267,14 @@ function M.resolve_anchor(doc_real, cwd, cfg, io_, ctx)
   local checkout = choose(candidates, cwd, coarse, io_, ctx, hint_is_fragment and hint or nil)
   if checkout ~= nil then
     anchor_memo[coarse] = checkout -- positives only; negatives must retry
+    return checkout
   end
-  return checkout
+  -- No built subtree: a valid backup jar directory plus the AOSP primary
+  -- signature is enough to claim the coarse root. Deliberately not memoized.
+  if backup_claim_allowed(coarse, cfg, io_) then
+    return coarse
+  end
+  return nil
 end
 
 return M
