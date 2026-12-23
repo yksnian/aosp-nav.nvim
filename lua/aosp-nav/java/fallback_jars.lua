@@ -1,6 +1,6 @@
 -- java/fallback_jars.lua: cross-project Soong jar fallback.
 --
--- The fallback directory is produced by scripts/collect_aosp_jars.sh and
+-- The fallback directory is produced by scripts/collect_aosp_jars.py and
 -- mirrors the Soong intermediates layout WITHOUT the leading "out/":
 --   <fallback_dir>/soong/.intermediates/<module>/<variant>/<tag>/<jar>
 --   <fallback_dir>/manifest.json
@@ -172,7 +172,7 @@ local function script_path()
   if dir == nil then
     return nil
   end
-  local candidate = pathutil.join(dir, "..", "..", "..", "scripts", "collect_aosp_jars.sh")
+  local candidate = pathutil.join(dir, "..", "..", "..", "scripts", "collect_aosp_jars.py")
   if candidate:sub(1, 1) ~= "/" and load_cwd then
     candidate = pathutil.join(load_cwd, candidate)
   end
@@ -185,7 +185,7 @@ local function script_path()
   return candidate
 end
 
----Run scripts/collect_aosp_jars.sh asynchronously. On success the script has
+---Run scripts/collect_aosp_jars.py asynchronously. On success the script has
 ---atomically swapped the destination and written a fresh manifest, so on_done
 ---is called to invalidate signatures and cached sessions.
 ---@param aosp_root string
@@ -228,7 +228,7 @@ function M.collect(aosp_root, dest, on_done)
   running = true
   local ok, err = pcall(
     vim.system,
-    { "bash", script, aosp_root, dest },
+    { "python3", script, aosp_root, dest },
     { text = true },
     function(result)
       running = false

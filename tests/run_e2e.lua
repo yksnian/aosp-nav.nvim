@@ -5458,6 +5458,8 @@ t.describe("E2E: cross-project backup jar fallback", function()
     -- Drive the real collect path through a synchronous vim.system shim.
     local saved_system = vim.system
     vim.system = function(cmd, _opts, cb)
+      t.raw_eq(cmd[1], "python3", "collection uses python3 explicitly")
+      t.truthy(cmd[2]:sub(-3) == ".py", "collection invokes the Python script")
       local out = "/tmp/aosp-nav-e2e-collect.out"
       local err = "/tmp/aosp-nav-e2e-collect.err"
       local line = string.format("%q %q %q %q > %q 2> %q", cmd[1], cmd[2], cmd[3], cmd[4], out, err)
