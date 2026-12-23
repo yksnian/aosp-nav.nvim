@@ -927,6 +927,12 @@ local function apply_to_client_impl(root_arg, sess, client)
           )
         )
       end
+      -- Record the roots actually pushed this time so the unremovable stale
+      -- entries do not stay in the persisted record and trigger the same
+      -- warning / heal on every subsequent live push.
+      if sp_rel ~= nil then
+        record_pushed(sp_rel)
+      end
       schedule_heal(gen)
       return
     end

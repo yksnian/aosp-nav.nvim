@@ -2889,6 +2889,83 @@ t.describe("E2E: window scope + live source-path sync", function()
     clear_e2e_sessions()
   end)
 
+  t.it("extras above MAX_EXTRAS update the pushed record to avoid repeated warnings", function()
+    local channel = require("aosp-nav.java.jdtls_channel")
+    local log_mod = require("aosp-nav.log")
+    local store = aosp_nav._store()
+    local S = require("aosp-nav.session")._state()
+    local scope = AOSP .. "/packages/modules"
+    local key = "v3\0" .. AOSP .. "\0" .. scope .. "\0" .. scope
+    local function rels(prefix, n)
+      local out = {}
+      for i = 1, n do
+        out[i] = prefix .. "/src" .. i
+      end
+      return out
+    end
+    local function abs_roots(prefixes)
+      local out = {}
+      for _, p in ipairs(prefixes) do
+        out[#out + 1] = scope .. "/" .. p
+      end
+      return out
+    end
+    clear_e2e_sessions()
+    S.sp_pushed, S.sp_pushed_lists = {}, {}
+    shim.shim.clients = {}
+    channel._remove_calls = 0
+    local client = shim.make_jdtls_client(scope)
+    client.config.cmd = {}
+    shim.shim.clients = { client }
+    store:update(AOSP, function(st)
+      st.sp_pushed = { [key] = rels("old", 17) }
+      return st
+    end)
+    local captured = {}
+    log_mod.set_sink(function(line)
+      captured[#captured + 1] = line
+    end)
+    local function apply(prefixes)
+      local sess = {
+        phase = "ready",
+        folder = scope,
+        module_root = scope,
+        checkout = AOSP,
+        jars = {},
+        source_paths = { abs_paths = abs_roots(prefixes), rel_paths = {} },
+      }
+      S.sessions[scope] = sess
+      require("aosp-nav.session")._apply_to_client(AOSP, sess, client)
+      return sess
+    end
+    local user_root = "external/user-configured-src"
+    local first = apply({ "new/src1", "new/src2", user_root })
+    t.raw_eq(first.sp_push.stale, 17, "the oversized diff is still visible")
+    t.raw_eq(channel._remove_calls, 0, "no bulk removal is attempted")
+    local first_log = table.concat(captured, "\n")
+    t.truthy(first_log:find("exceed the 16%-root limit", 1, false), "warning logged once")
+    t.raw_eq(#store:load(AOSP).sp_pushed[key], 3, "the record matches the roots actually pushed")
+    local pushed = store:load(AOSP).sp_pushed[key]
+    local found_user = false
+    for _, r in ipairs(pushed) do
+      if r == user_root then
+        found_user = true
+      end
+    end
+    t.truthy(found_user, "user-configured root is preserved")
+
+    captured = {}
+    local second = apply({ "new/src1", "new/src2", user_root })
+    t.raw_eq(second.sp_push.stale, 0, "no stale roots remain to re-diff")
+    t.falsy(
+      table.concat(captured, "\n"):find("exceed the 16%-root limit", 1, false),
+      "no repeated limit warning"
+    )
+    t.raw_eq(channel._remove_calls, 0, "still no removeFromSourcePath command")
+    log_mod.set_sink(nil)
+    clear_e2e_sessions()
+  end)
+
   t.it("a real shrink of 3 roots under one module_root still reaches removal", function()
     local channel = require("aosp-nav.java.jdtls_channel")
     local store = aosp_nav._store()

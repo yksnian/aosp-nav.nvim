@@ -102,6 +102,27 @@ t.describe("fallback_jars.scan", function()
     })
     t.raw_eq(scanned, nil)
   end)
+
+  t.it("caches the scan result by manifest signature and honours invalidate", function()
+    fallback._reset()
+    local calls = 0
+    local other_module = base .. "/libcore/core-oj/android_common/combined/core-oj.jar"
+    local list = function()
+      calls = calls + 1
+      return { own, other_module }
+    end
+    local first = fallback.scan(DIR, defaults, engine, { list_jars = list, sig = "sig-1" })
+    t.raw_eq(calls, 1)
+    t.raw_eq(#first.jars, 2)
+    local second = fallback.scan(DIR, defaults, engine, { list_jars = list, sig = "sig-1" })
+    t.raw_eq(calls, 1, "same signature reuses the cached scan")
+    t.raw_eq(second, first, "the cached result object is reused")
+    fallback.scan(DIR, defaults, engine, { list_jars = list, sig = "sig-2" })
+    t.raw_eq(calls, 2, "a changed signature rescans")
+    fallback.invalidate(DIR)
+    fallback.scan(DIR, defaults, engine, { list_jars = list, sig = "sig-2" })
+    t.raw_eq(calls, 3, "invalidate clears the scan cache")
+  end)
 end)
 
 t.describe("fallback_jars.collect", function()

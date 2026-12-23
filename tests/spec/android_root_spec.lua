@@ -4,12 +4,25 @@ local t = require("t")
 local path = require("aosp-nav.util.path")
 local ar = require("aosp-nav.android_root")
 
+---A real filesystem always has parent dirs: any <root>/out/... entry implies
+---<root>/out exists (is_built requires it as a cheap pre-check).
+local function with_out(dirs)
+  for p in pairs(dirs) do
+    local base = p:match("^(.*)/out/")
+    if base then
+      dirs[base .. "/out"] = true
+    end
+  end
+  return dirs
+end
+
 local function detect_with_dirs(dirs, seed)
   ar._reset_memo()
   local set = {}
   for _, d in ipairs(dirs) do
     set[d] = true
   end
+  with_out(set)
   return ar.detect_aosp_root(seed, function(p)
     return set[p] == true
   end)
@@ -24,6 +37,7 @@ t.describe("detect_aosp_root", function()
       [path.join(root, "frameworks/base")] = true,
     }
     local files = { [path.join(root, "build/envsetup.sh")] = true }
+    with_out(dirs)
     local r = ar.detect_aosp_root(path.join(root, "frameworks/base/core/java/A.java"), function(p)
       return dirs[p] == true
     end, function(p)
@@ -48,6 +62,7 @@ t.describe("detect_aosp_root", function()
     local root = "/t/partial"
     local dirs = { [path.join(root, "out/soong/.intermediates")] = true }
     local files = { [path.join(root, ar.NINJA_PROBE)] = true }
+    with_out(dirs)
     local r = ar.detect_aosp_root(path.join(root, "frameworks/base/x.java"), function(p)
       return dirs[p] == true
     end, function(p)
@@ -78,6 +93,7 @@ t.describe("detect_aosp_root", function()
     ar._reset_memo()
     local root = "/t/fixture"
     local dirs = { [path.join(root, "out/soong/.intermediates")] = true }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -96,6 +112,7 @@ t.describe("detect_aosp_root", function()
       [path.join(root, ".repo")] = true,
       [path.join(fixture, "out/soong/.intermediates")] = true,
     }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -134,6 +151,7 @@ t.describe("detect_aosp_root", function()
       [path.join(aosp, "out/soong/.intermediates")] = true,
     }
     local files = { [path.join(aosp, ar.INDEX_PROBE)] = true }
+    with_out(dirs)
     local r = ar.detect_aosp_root(path.join(aosp, "vendor/link/Foo.java"), function(p)
       return dirs[p] == true
     end, function(p)
@@ -156,6 +174,7 @@ t.describe("detect_aosp_root", function()
       [path.join(aosp, ar.INDEX_PROBE)] = true,
       [path.join(sibling, ar.INDEX_PROBE)] = true,
     }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -173,7 +192,7 @@ t.describe("detect_aosp_root", function()
     local inner = path.join(outer, "google/aosp")
     local files = { [path.join(inner, ar.INDEX_PROBE)] = true }
     local r = ar.detect_aosp_root(path.join(inner, "x.java"), function(p)
-      return p == path.join(outer, ".repo")
+      return p == path.join(outer, ".repo") or p == path.join(inner, "out")
     end, function(p)
       return files[p] == true
     end)
@@ -189,6 +208,7 @@ t.describe("detect_aosp_root", function()
       [path.join(inner, "out/soong/.intermediates")] = true,
     }
     local files = { [path.join(inner, ar.INDEX_PROBE)] = true }
+    with_out(dirs)
     local is_file = function(p)
       return files[p] == true
     end
@@ -239,6 +259,7 @@ t.describe("detect_aosp_root", function()
       [path.join(aosp, "out/soong/.intermediates")] = true,
     }
     local files = { [path.join(aosp, ar.INDEX_PROBE)] = true }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -256,6 +277,7 @@ t.describe("detect_aosp_root", function()
     ar._reset_memo()
     local dirs = { [path.join(root, "out/soong/.intermediates")] = true }
     local files = { [path.join(root, ar.NINJA_PROBE)] = true }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -287,6 +309,8 @@ end)
 
 t.describe("is_built strong signals", function()
   local function probe(dirs, files)
+    with_out(dirs)
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -348,6 +372,7 @@ t.describe("resolve_root", function()
       [path.join(aosp, "out/soong/.intermediates")] = true,
     }
     local files = { [path.join(aosp, ar.INDEX_PROBE)] = true }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -376,6 +401,7 @@ t.describe("resolve_root", function()
       [path.join(alias, "build/envsetup.sh")] = true,
       [path.join(built, ar.INDEX_PROBE)] = true,
     }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -403,6 +429,7 @@ t.describe("resolve_root", function()
       [path.join(alias, "build/envsetup.sh")] = true,
       [path.join(aosp, ar.INDEX_PROBE)] = true,
     }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -434,6 +461,7 @@ t.describe("resolve_root", function()
       [path.join(aosp, ar.INDEX_PROBE)] = true,
       [path.join(sibling, ar.INDEX_PROBE)] = true,
     }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -447,6 +475,7 @@ t.describe("resolve_root", function()
     ar._reset_memo()
     local outer = "/t/unbuilt"
     local dirs = { [path.join(outer, ".repo")] = true }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -468,6 +497,7 @@ t.describe("resolve_root", function()
     ar._reset_memo()
     local aosp = "/t/only"
     local dirs = { [path.join(aosp, "out/soong/.intermediates")] = true }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -482,6 +512,7 @@ t.describe("resolve_root", function()
       [path.join(aosp, "out/soong/.intermediates")] = true,
       [path.join(other, "out/soong/.intermediates")] = true,
     }
+    with_out(dirs)
     local is_dir = function(p)
       return dirs[p] == true
     end
@@ -491,7 +522,7 @@ t.describe("resolve_root", function()
   t.it("exports the built check used for symlink ownership", function()
     local root = "/t/built-export"
     local is_dir = function(p)
-      return p == path.join(root, "out/soong/.intermediates")
+      return p == path.join(root, "out") or p == path.join(root, "out/soong/.intermediates")
     end
     local is_file = function(p)
       return p == path.join(root, ar.INDEX_PROBE)
@@ -504,6 +535,7 @@ end)
 t.describe("built_subtrees", function()
   local function fake_io(entries, dirs, symlinks, files)
     files = files or {}
+    with_out(dirs)
     return {
       list_dir = function(p)
         return entries[p]
@@ -584,5 +616,75 @@ t.describe("built_subtrees", function()
     local files = { [path.join(deep, ar.INDEX_PROBE)] = true }
     t.raw_eq(#ar.built_subtrees(root, fake_io(entries, dirs, {}, files), 2), 0)
     t.raw_eq(#ar.built_subtrees(root, fake_io(entries, dirs, {}, files), 4), 1)
+  end)
+
+  t.it("caches a scan by stamp and io_.stat identity", function()
+    ar._reset_memo()
+    local root = "/t/bt-memo"
+    local built = path.join(root, "google/aosp")
+    local entries = {
+      [root] = { "google" },
+      [path.join(root, "google")] = { "aosp" },
+      [built] = { "out" },
+    }
+    local dirs = {
+      [path.join(root, "google")] = true,
+      [built] = true,
+      [path.join(built, "out/soong/.intermediates")] = true,
+    }
+    local files = { [path.join(built, ar.INDEX_PROBE)] = true }
+    local mtime = { 1000 }
+    local io_a = fake_io(entries, dirs, {}, files)
+    io_a.stat = function(p)
+      if p == root then
+        return { mtime_ms = mtime[1] }
+      end
+      return nil
+    end
+    local calls = 0
+    local counting_list = function(p)
+      calls = calls + 1
+      return io_a.list_dir(p)
+    end
+    local counting_io = {}
+    for k, v in pairs(io_a) do
+      counting_io[k] = v
+    end
+    counting_io.list_dir = counting_list
+
+    local first = ar.built_subtrees(root, counting_io, 3)
+    t.raw_eq(#first, 1)
+    t.truthy(calls > 0)
+    local before = calls
+    local second = ar.built_subtrees(root, counting_io, 3)
+    t.raw_eq(#second, 1)
+    t.raw_eq(calls, before, "same stamp and io_.stat hit the cache without list_dir")
+
+    -- Changing the coarse mtime invalidates the cache.
+    mtime[1] = 2000
+    ar.built_subtrees(root, counting_io, 3)
+    t.truthy(calls > before, "stamp change triggers a fresh walk")
+
+    -- A different io_.stat (different injected IO) never shares the cache.
+    local before_other = calls
+    local io_b = fake_io(entries, dirs, {}, files)
+    io_b.stat = function(p)
+      return io_a.stat(p)
+    end
+    local orig_list_b = io_b.list_dir
+    io_b.list_dir = function(p)
+      calls = calls + 1
+      return orig_list_b(p)
+    end
+    ar.built_subtrees(root, io_b, 3)
+    t.truthy(calls > before_other, "different io_.stat does not hit the cache")
+
+    -- _reset_memo clears the cache too.
+    local saved_stat = counting_io.stat
+    ar._reset_memo()
+    local before_reset = calls
+    ar.built_subtrees(root, counting_io, 3)
+    t.truthy(calls > before_reset, "_reset_memo invalidates the cache")
+    t.raw_eq(counting_io.stat, saved_stat)
   end)
 end)

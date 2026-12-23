@@ -59,7 +59,15 @@ local STRONG_PROBES = { M.INDEX_PROBE, M.NINJA_PROBE, M.MAKE_NINJA_PROBE }
 -- authoritative for its own walk.
 local root_memo = {} -- primary hits
 local fallback_memo = {} -- fallback hits (weaker; never consulted by primary)
-local built_memo = {} -- built subtrees (below a primary root; weaker than primary)
+local _built_version = 0 -- bumped whenever built_memo learns a new built subtree
+local built_memo = setmetatable({}, {
+  __newindex = function(t, k, v)
+    rawset(t, k, v)
+    _built_version = _built_version + 1
+  end,
+})
+-- root\0depth -> { stamp, found, io_ref } for built_subtrees()
+local built_subtrees_memo = {}
 
 ---Optional canonicalizer (set by the nvim layer to fs.realpath): the same
 ---tree reached through a symlink must yield the same root string, otherwise
@@ -91,6 +99,10 @@ function M._reset_memo()
   for k in pairs(built_memo) do
     built_memo[k] = nil
   end
+  for k in pairs(built_subtrees_memo) do
+    built_subtrees_memo[k] = nil
+  end
+  _built_version = 0
 end
 
 function M._memo()
@@ -150,6 +162,11 @@ end
 ---keep the legacy directory-only probe for pure-directory callers.
 local function is_built(p, is_dir, is_file)
   if is_file ~= nil then
+    -- All strong signals live under out/; one directory stat prunes the
+    -- expensive probe chain for every non-build directory.
+    if not is_dir(pathutil.join(p, "out")) then
+      return false
+    end
     for _, probe in ipairs(STRONG_PROBES) do
       if is_file(pathutil.join(p, probe)) then
         return true
@@ -193,6 +210,26 @@ function M.built_subtrees(root, io_, max_depth)
     return found
   end
   max_depth = max_depth or 3
+  local norm_root = pathutil.normalize(root)
+  local io_ref = io_.stat or io_.list_dir
+  local mtime = nil
+  if io_.stat then
+    local st = io_.stat(norm_root)
+    if type(st) == "table" and type(st.mtime_ms) == "number" then
+      mtime = st.mtime_ms
+    end
+  end
+  local stamp = tostring(_built_version) .. "|" .. (mtime ~= nil and tostring(mtime) or "?")
+  local key = norm_root .. "\0" .. tostring(max_depth)
+  local cached = built_subtrees_memo[key]
+  if cached ~= nil and cached.stamp == stamp and cached.io_ref == io_ref then
+    local copy = {}
+    for i, v in ipairs(cached.found) do
+      copy[i] = v
+    end
+    return copy
+  end
+
   local is_dir = io_.is_dir or function()
     return false
   end
@@ -216,7 +253,7 @@ function M.built_subtrees(root, io_, max_depth)
       if not SUBTREE_SKIP[name] then
         local p = pathutil.join(dir, name)
         if not is_symlink(p) and is_dir(p) then
-          if is_built(p, is_dir, is_file) then
+          if is_dir(pathutil.join(p, "out")) and is_built(p, is_dir, is_file) then
             if not seen[p] then
               seen[p] = true
               found[#found + 1] = p
@@ -228,7 +265,8 @@ function M.built_subtrees(root, io_, max_depth)
       end
     end
   end
-  walk(pathutil.normalize(root), 0)
+  walk(norm_root, 0)
+  built_subtrees_memo[key] = { stamp = stamp, found = found, io_ref = io_ref }
   return found
 end
 

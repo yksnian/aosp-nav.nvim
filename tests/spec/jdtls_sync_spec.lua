@@ -1220,9 +1220,14 @@ t.describe("session: v3 pushed-set identity", function()
       t.truthy(body:find(":Aosp!", 1, true) ~= nil, "explicit reload is suggested")
       t.raw_eq(
         #store:load(ROOT).sp_pushed[v3_key(ROOT, SCOPE, SCOPE)],
-        20,
-        "the record is not rewritten to a plan we did not apply"
+        3,
+        "the record is updated to the roots actually pushed, so the unremovable extras are not re-diffed"
       )
+      local before = #logs
+      apply(SCOPE, abs_roots(SCOPE, "src", 3), client)
+      local second = table.concat(logs, "\n", before + 1)
+      t.falsy(second:find("exceed the 16%-root limit", 1, false), "no repeated limit warning")
+      t.raw_eq(channel._remove_calls, 0, "still no removeFromSourcePath command")
     end)
   end)
 

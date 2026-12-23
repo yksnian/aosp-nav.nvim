@@ -19,6 +19,7 @@ local walk = require("aosp-nav.infra.walk")
 local M = {}
 
 local sig_cache = {} -- dir -> { mtime, sig, info }
+local scan_cache = {} -- dir -> { sig, result } (result may be nil)
 local running = false
 -- Captured at require time: when `source` is relative (plain-Lua specs with
 -- `package.path = "./lua/?.lua"`), it is relative to the cwd at load time,
@@ -114,12 +115,21 @@ end
 ---@param dir string fallback root containing soong/.intermediates and manifest.json
 ---@param defaults table defaults.lua table
 ---@param filters table core/filters.FilterEngine instance
----@param opts table|nil { list_jars, should_cancel, on_dirs }
+---@param opts table|nil { list_jars, should_cancel, on_dirs, sig, io_ }
 ---@return table|nil { jars, stats } (nil when no target jar survives)
 function M.scan(dir, defaults, filters, opts)
   opts = opts or {}
   if type(dir) ~= "string" or dir == "" then
     return nil
+  end
+  -- Production walks are cached by manifest signature; injected list_jars
+  -- (specs) run independently unless an explicit sig is supplied.
+  local sig = opts.sig or (opts.list_jars == nil and M.signature(dir, opts.io_) or nil)
+  if sig ~= nil then
+    local cached = scan_cache[dir]
+    if cached ~= nil and cached.sig == sig then
+      return cached.result
+    end
   end
   local base = pathutil.join(dir, "soong/.intermediates")
   local list_jars = opts.list_jars
@@ -134,18 +144,24 @@ function M.scan(dir, defaults, filters, opts)
     return nil
   end
   local scanned = scanner.scan_base(base, paths, defaults, filters)
-  if scanned == nil or type(scanned.jars) ~= "table" or #scanned.jars == 0 then
-    return nil
+  local result = nil
+  if scanned ~= nil and type(scanned.jars) == "table" and #scanned.jars > 0 then
+    result = scanned
   end
-  return scanned
+  if sig ~= nil then
+    scan_cache[dir] = { sig = sig, result = result }
+  end
+  return result
 end
 
----Forget cached signatures (all dirs when dir is nil).
+---Forget cached signatures and scan results (all dirs when dir is nil).
 function M.invalidate(dir)
   if dir == nil then
     sig_cache = {}
+    scan_cache = {}
   else
     sig_cache[dir] = nil
+    scan_cache[dir] = nil
   end
 end
 
@@ -266,6 +282,7 @@ end
 M._reset = function()
   running = false
   sig_cache = {}
+  scan_cache = {}
 end
 
 return M

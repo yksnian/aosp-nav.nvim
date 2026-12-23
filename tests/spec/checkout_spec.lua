@@ -46,6 +46,7 @@ local function fake_io(built)
   dir(pathutil.join(AGG, "frameworks/base/core/java/android/app"))
   files[DOC] = true
   for _, b in ipairs(built) do
+    dir(pathutil.join(b, "out"))
     dir(pathutil.join(b, "out/soong/.intermediates"))
     files[pathutil.join(b, ar.INDEX_PROBE)] = true
   end
@@ -68,6 +69,7 @@ local function fake_io(built)
     end,
     built_set = built_set,
     add_built = function(p)
+      dir(pathutil.join(p, "out"))
       dir(pathutil.join(p, "out/soong/.intermediates"))
       files[pathutil.join(p, ar.INDEX_PROBE)] = true
     end,
