@@ -127,14 +127,14 @@ function M.check()
     if fb_info then
       info(
         string.format(
-          "backup jars available: %s jar(s), collected %s from %s (press c in :Aosp to re-collect)",
+          "backup jars available: %s jar(s), collected %s from %s (press C in :Aosp to re-collect)",
           tostring(fb_info.count or 0),
           tostring(fb_info.generated_at or "?"),
           tostring(fb_info.source_root or "?")
         )
       )
     else
-      info("no backup jar manifest at " .. cfg.jar_fallback_dir .. "; press c in :Aosp to collect")
+      info("no backup jar manifest at " .. cfg.jar_fallback_dir .. "; press C in :Aosp to collect")
     end
   end
   if fs.is_file(root .. "/out/soong/module_bp_cc_deps.json") then
@@ -164,8 +164,7 @@ function M.check()
     elseif sess.phase == "fallback" then
       warn(
         string.format(
-          "fallback session: %d backup jar(s) injected — no target jars in this checkout; "
-            .. "cross-version source views are possible",
+          "fallback session: %d backup jar(s) injected — no target jars in this checkout",
           #sess.jars
         )
       )

@@ -5,7 +5,7 @@
 -- the shortest command:
 --
 --   :Aosp               self-check panel (actions: e fix Eclipse, m modules,
---                       r rescan, L log, c collect backup jars, q close)
+--                       r rescan, L log, C backup jars, q close)
 --   :AospRescan[!]      drop the jar cache and rescan; ! also restarts jdt.ls
 --                       and re-walks the Eclipse guard
 --   :AospModules        the module picker

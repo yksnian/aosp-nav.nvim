@@ -207,11 +207,15 @@ function M.collect(D)
       "General"
     )
   elseif sess and sess.phase == "fallback" then
+    local detail = "no target jars — using backup jars"
+    if type(cfg.jar_fallback_dir) == "string" and cfg.jar_fallback_dir ~= "" then
+      detail = detail .. " from " .. cfg.jar_fallback_dir
+    end
     row(
       nil,
       "build outputs",
-      "no target jars — using backup jars (cross-version source views possible)",
-      "build the android source tree, or press c to re-collect backups",
+      detail,
+      "build the android source tree, or press C to re-collect backups",
       "General"
     )
   end
@@ -248,7 +252,7 @@ function M.collect(D)
       local cwd = (D.workspace_folders())[1]
       row(
         nil,
-        "window scope",
+        "window",
         string.format("%s outside root; scope falls back to the opened file", cwd and cwd or "none"),
         ":cd inside the AOSP tree, then :AospRescan"
       )
@@ -259,11 +263,11 @@ function M.collect(D)
         -- whole tree" clause and its action were pure explanation, not state.
         row(
           nil,
-          "window scope",
+          "window",
           string.format("%s (root window%s)", wf, src_note and (", " .. src_note) or "")
         )
       else
-        row(true, "window scope", string.format("%s (%s)", wf, src_note or wf_src or "scope"))
+        row(true, "window", src_note and string.format("%s (%s)", wf, src_note) or wf)
       end
     end
   end
@@ -417,11 +421,10 @@ function M.collect(D)
       if info then
         full = full
           .. string.format(
-            "; collected %s (%s jar(s) in manifest)%s%s",
+            "; collected %s (%s jar(s) in manifest)%s",
             tostring(info.generated_at or "?"),
             tostring(info.count or 0),
-            info.source_root and ("; from " .. tostring(info.source_root)) or "",
-            "; backup jars may come from a different platform version"
+            info.source_root and ("; from " .. tostring(info.source_root)) or ""
           )
       end
       row(true, "jar source", string.format("%d jar(s) [backup]", #sess.jars), nil, "Java", full)
@@ -803,7 +806,7 @@ function M.render(lines, show_all)
   out[#out + 1] = string.rep("─", 74)
   out[#out + 1] = "✓ ok   ⚠ warning   - info"
   out[#out + 1] =
-    "Tab full details   e fix guard   m modules   r rescan (! reloads jdt.ls)   c collect backup jars   L log   q close"
+    "Tab(details)   e(fix guard)   m(modules)   r(rescan)   C(backup jars)   L(log)   q(close)"
   return table.concat(out, "\n")
 end
 
@@ -875,7 +878,7 @@ function M.open(D)
       close()
       require("aosp-nav.commands").rescan()
     end,
-    c = function()
+    C = function()
       close()
       require("aosp-nav.commands").collect_fallback_jars()
     end,

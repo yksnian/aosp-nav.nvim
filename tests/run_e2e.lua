@@ -1841,7 +1841,7 @@ t.describe("E2E: eclipse guard + commands", function()
     t.truthy(text:find("jar source", 1, true))
     t.truthy(text:find("eclipse guard", 1, true))
     -- the panel names the window kind: root vs subtree decides the picker scope
-    t.truthy(text:find("window scope", 1, true), "window scope row present")
+    t.truthy(text:find("window:", 1, true), "window row present")
     t.truthy(
       text:find("root window", 1, true),
       "workspace folder == root is labelled a root window"
@@ -2190,7 +2190,7 @@ t.describe("E2E: eclipse guard + commands", function()
       expanded:find("Connectivity/M16", 1, true),
       "MOD_FULL: Tab view carries the full module list"
     )
-    t.truthy(expanded:find("Tab full details", 1, true), "MOD_FOOTER: panel footer documents Tab")
+    t.truthy(expanded:find("Tab(details)", 1, true), "MOD_FOOTER: panel footer documents Tab")
     t.truthy(expanded:find("✓ ok   ⚠ warning   - info", 1, true), "LEGEND: warning label")
     t.falsy(expanded:find("⚠ issue", 1, true), "LEGEND: no stale issue label")
     -- A plan anchored to a different scope than the current window is the

@@ -21,10 +21,10 @@ t.describe("diagnostics panel text", function()
     t.raw_eq(diagnostics._utf8_len("a中b文c"), 5)
   end)
 
-  t.it("documents the c collect-backup-jars action in the footer", function()
+  t.it("documents the C backup-jars action in the footer", function()
     local rendered = diagnostics.render({})
-    t.truthy(rendered:find("c collect backup jars", 1, true))
-    t.truthy(rendered:find("Tab full details", 1, true))
+    t.truthy(rendered:find("C(backup jars)", 1, true))
+    t.truthy(rendered:find("Tab(details)", 1, true))
   end)
 end)
 
