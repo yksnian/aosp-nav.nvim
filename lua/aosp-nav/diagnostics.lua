@@ -4,6 +4,7 @@
 local pathutil = require("aosp-nav.util.path")
 local ar = require("aosp-nav.android_root")
 local fs = require("aosp-nav.infra.fs")
+local fallback_jars = require("aosp-nav.java.fallback_jars")
 
 local M = {}
 
@@ -165,7 +166,13 @@ function M.collect(D)
   end
   local phase_label = "no session yet"
   if sess then
-    phase_label = sess.phase == "source-only" and "source-only (no build outputs)" or sess.phase
+    if sess.phase == "source-only" then
+      phase_label = "source-only (no build outputs)"
+    elseif sess.phase == "fallback" then
+      phase_label = "fallback (backup jars)"
+    else
+      phase_label = sess.phase
+    end
   end
   -- The jar count belongs to the Java "jar source" row; repeating it here
   -- was the most visible duplication in the panel. "active editor" is the
@@ -197,6 +204,14 @@ function M.collect(D)
       "build outputs",
       "missing or empty — source-only (module sources from the open file)",
       "build the android source tree",
+      "General"
+    )
+  elseif sess and sess.phase == "fallback" then
+    row(
+      nil,
+      "build outputs",
+      "no target jars — using backup jars (cross-version source views possible)",
+      "build the android source tree, or press c to re-collect backups",
       "General"
     )
   end
@@ -396,6 +411,20 @@ function M.collect(D)
         "Java",
         "no build outputs: no jar classpath; sourcePaths cover the opened module"
       )
+    elseif sess.phase == "fallback" then
+      local info = cfg.jar_fallback_dir and fallback_jars.source_info(cfg.jar_fallback_dir) or nil
+      local full = string.format("%d jar(s) injected [backup]", #sess.jars)
+      if info then
+        full = full
+          .. string.format(
+            "; collected %s (%s jar(s) in manifest)%s%s",
+            tostring(info.generated_at or "?"),
+            tostring(info.count or 0),
+            info.source_root and ("; from " .. tostring(info.source_root)) or "",
+            "; backup jars may come from a different platform version"
+          )
+      end
+      row(true, "jar source", string.format("%d jar(s) [backup]", #sess.jars), nil, "Java", full)
     elseif p.mode == "closure" then
       -- Module selection is reported once, in sourceRootModules below (with
       -- its concrete paths). The reconciliation is diagnostic detail, so
@@ -774,7 +803,7 @@ function M.render(lines, show_all)
   out[#out + 1] = string.rep("─", 74)
   out[#out + 1] = "✓ ok   ⚠ warning   - info"
   out[#out + 1] =
-    "Tab full details   e fix guard   m modules   r rescan (! reloads jdt.ls)   L log   q close"
+    "Tab full details   e fix guard   m modules   r rescan (! reloads jdt.ls)   c collect backup jars   L log   q close"
   return table.concat(out, "\n")
 end
 
@@ -845,6 +874,10 @@ function M.open(D)
     r = function()
       close()
       require("aosp-nav.commands").rescan()
+    end,
+    c = function()
+      close()
+      require("aosp-nav.commands").collect_fallback_jars()
     end,
     L = function()
       close()

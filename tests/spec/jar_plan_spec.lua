@@ -876,6 +876,27 @@ t.describe("jar_plan: module jars are removed when their sources are injected", 
     t.raw_eq(dropped, 0)
     t.raw_eq(#kept, #jars)
   end)
+
+  t.it("rebases backup jars via opts.jar_root so injected modules keep source priority", function()
+    local jar_root = "/backup/soong/.intermediates"
+    local backup_jars = {
+      "/backup/soong/.intermediates/packages/modules/Wifi/framework/framework-wifi.impl/android_common/javac/framework-wifi.jar",
+      "/backup/soong/.intermediates/frameworks/base/framework/android_common/javac/framework.jar",
+    }
+    local kept, dropped = jar_plan.drop_module_jars(
+      backup_jars,
+      root,
+      { "packages/modules/Wifi/framework" },
+      { jar_root = jar_root }
+    )
+    t.raw_eq(dropped, 1, "the injected module's backup jar is dropped")
+    t.same_list(kept, { backup_jars[2] })
+    -- Without jar_root the backup paths are outside root and cannot be matched.
+    local untouched, no_drop =
+      jar_plan.drop_module_jars(backup_jars, root, { "packages/modules/Wifi/framework" })
+    t.raw_eq(no_drop, 0)
+    t.raw_eq(#untouched, 2)
+  end)
 end)
 
 t.describe("jar_plan: generated-source modules keep implementation jars", function()

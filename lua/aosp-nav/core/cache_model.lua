@@ -35,11 +35,16 @@ end
 ---true when `c` may be used without a rescan.
 ---c.build_mtime_ms == nil (absent) or json.null -> stale (upgrade path)
 ---build_mtime_ms == nil (current stamp unknown) -> accept
-function M.is_cache_valid(c, version, fhash, build_mtime_ms)
+---fallback_sig is the backup-jar manifest digest (nil when no backup is
+---active); a mismatch invalidates a cache written against a different backup.
+function M.is_cache_valid(c, version, fhash, build_mtime_ms, fallback_sig)
   if type(c) ~= "table" then
     return false
   end
   if c.version ~= version or c.filters_hash ~= fhash then
+    return false
+  end
+  if (c.fallback_sig or nil) ~= (fallback_sig or nil) then
     return false
   end
   local jars = c.jars

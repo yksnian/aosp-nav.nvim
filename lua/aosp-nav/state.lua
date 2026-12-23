@@ -360,6 +360,14 @@ local function invalidate(file)
   read_cache[file] = nil
 end
 
+---Drop every process-level decoded cache entry. Disk files are untouched;
+---the next read reloads them (used after collecting backup jars).
+function Store:invalidate_cache()
+  for file in pairs(read_cache) do
+    read_cache[file] = nil
+  end
+end
+
 ---Read + shape-check with the process cache. `err` keeps the same contract
 ---as read_json_file: a non-nil err means an existing corrupt file.
 local function cached_read(file, kind)

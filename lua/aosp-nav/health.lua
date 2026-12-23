@@ -3,6 +3,7 @@
 -- module index, language-server wiring hints.
 
 local pathutil = require("aosp-nav.util.path")
+local fallback_jars = require("aosp-nav.java.fallback_jars")
 
 local M = {}
 
@@ -120,6 +121,22 @@ function M.check()
         .. "derives source roots from the open file (source_roots adds more)"
     )
   end
+  local cfg = require("aosp-nav").get_opts() or {}
+  if type(cfg.jar_fallback_dir) == "string" and cfg.jar_fallback_dir ~= "" then
+    local fb_info = fallback_jars.source_info(cfg.jar_fallback_dir)
+    if fb_info then
+      info(
+        string.format(
+          "backup jars available: %s jar(s), collected %s from %s (press c in :Aosp to re-collect)",
+          tostring(fb_info.count or 0),
+          tostring(fb_info.generated_at or "?"),
+          tostring(fb_info.source_root or "?")
+        )
+      )
+    else
+      info("no backup jar manifest at " .. cfg.jar_fallback_dir .. "; press c in :Aosp to collect")
+    end
+  end
   if fs.is_file(root .. "/out/soong/module_bp_cc_deps.json") then
     ok("cc build index present (cpp tier: cc_deps)")
   elseif fs.is_file(root .. "/out/soong/development/ide/compdb/compile_commands.json") then
@@ -144,6 +161,14 @@ function M.check()
   if sess then
     if sess.phase == "ready" then
       ok(string.format("session ready: %d jars injected (%s)", #sess.jars, sess.plan.mode))
+    elseif sess.phase == "fallback" then
+      warn(
+        string.format(
+          "fallback session: %d backup jar(s) injected — no target jars in this checkout; "
+            .. "cross-version source views are possible",
+          #sess.jars
+        )
+      )
     elseif sess.phase == "source-only" then
       local n = sess.source_paths and sess.source_paths.rel_paths and #sess.source_paths.rel_paths
         or 0

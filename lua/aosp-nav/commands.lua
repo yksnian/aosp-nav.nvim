@@ -5,7 +5,7 @@
 -- the shortest command:
 --
 --   :Aosp               self-check panel (actions: e fix Eclipse, m modules,
---                       r rescan, L log, q close)
+--                       r rescan, L log, c collect backup jars, q close)
 --   :AospRescan[!]      drop the jar cache and rescan; ! also restarts jdt.ls
 --                       and re-walks the Eclipse guard
 --   :AospModules        the module picker
@@ -18,6 +18,7 @@
 local pathutil = require("aosp-nav.util.path")
 local ar = require("aosp-nav.android_root")
 local fs = require("aosp-nav.infra.fs")
+local fallback_jars = require("aosp-nav.java.fallback_jars")
 
 local M = {}
 
@@ -246,6 +247,7 @@ local function cmd_reset()
   local removed = D.store:clear_all_checkouts()
   session.reset()
   local msg = "[aosp-nav] settings written by the plugin have been rolled back"
+    .. " (backup jar directory kept: it is user data)"
   if #removed > 0 then
     msg = msg .. "; removed " .. #removed .. " checkout folders"
     if orphan_roots > 0 then
@@ -282,6 +284,44 @@ end
 
 function M.rescan()
   cmd_rescan({ bang = false })
+end
+
+---Collect Soong jars from a checkout with build outputs into the configured
+---backup directory for cross-project fallback. Wired to the `:Aosp` panel's
+---`c` action so the command surface stays at four.
+function M.collect_fallback_jars()
+  local cfg = D.cfg()
+  local dest = cfg.jar_fallback_dir
+  if type(dest) ~= "string" or dest == "" then
+    D.notify("jar fallback directory is disabled in config", vim.log.levels.WARN)
+    return false
+  end
+  local root = current_root()
+  if root == nil then
+    D.notify("cannot detect an AOSP root with build outputs to collect from", vim.log.levels.WARN)
+    return false
+  end
+  if not fs.is_dir(pathutil.join(root, "out/soong/.intermediates")) then
+    D.notify("no Soong intermediates under " .. root .. "; nothing to collect", vim.log.levels.WARN)
+    return false
+  end
+  D.notify("collecting backup jars from " .. root .. " (async)", vim.log.levels.INFO)
+  return fallback_jars.collect(root, dest, function(ok, msg)
+    if ok then
+      require("aosp-nav.session").invalidate_fallback()
+      local info = fallback_jars.source_info(dest)
+      D.notify(
+        string.format(
+          "backup jars collected: %d jar(s) — %s",
+          tonumber(info and info.count) or 0,
+          tostring(msg)
+        ),
+        vim.log.levels.INFO
+      )
+    else
+      D.notify("backup jar collection failed: " .. tostring(msg), vim.log.levels.ERROR)
+    end
+  end)
 end
 
 function M.register(deps)

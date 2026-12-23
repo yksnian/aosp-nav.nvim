@@ -48,6 +48,21 @@ M.CPP_HEADER_LIB_DEPTH = 3
 -- 子树窗口会失去自己的自动选择)。
 M.DEFAULT_ROOT_MODULES = { "frameworks/base/core/java", "frameworks/base/services/core" }
 
+-- Cross-project backup jars. Only consulted when the current checkout has
+-- zero target jar artifacts in its own out/ (strict fallback, never mixed).
+-- The directory is populated by the `:Aosp` panel's `c` action and stays under
+-- the user's control (:AospReset does not delete it).
+local function default_jar_fallback_dir()
+  if vim ~= nil and vim.fn and vim.fn.expand then
+    local ok, p = pcall(vim.fn.expand, "~/.usr/android_jars")
+    if ok and type(p) == "string" and p ~= "" then
+      return p
+    end
+  end
+  local home = os.getenv("HOME")
+  return home and (home .. "/.usr/android_jars") or nil
+end
+
 M.defaults = {
   enabled = true,
   ---Checkout ANCHOR for jars/index/cache — NOT the jdt.ls root_dir. Either an
@@ -56,6 +71,10 @@ M.defaults = {
   ---the same config works on another PC with a different checkout prefix.
   ---Auto-detected from the opened file when nil.
   android_root = nil,
+  ---Backup Soong jars collected from another checkout. Used ONLY when this
+  ---checkout has no target jar artifacts in out/; override to relocate or
+  ---set to nil/false to disable fallback entirely.
+  jar_fallback_dir = default_jar_fallback_dir(),
   ---Compatibility key for the jdt.ls root. "auto" keeps the two defaults:
   ---opened from the checkout top -> that checkout is the root; otherwise the
   ---nearest `.git` project of the canonical document path. "tree" forces the

@@ -5,7 +5,7 @@
 -- itself: `component()` is a plain function the user may wire up manually,
 -- and `publish()` fires a User autocmd.
 --
--- States: idle / scanning / ready(n) / source-only / blocked(n stale)
+-- States: idle / scanning / ready(n) / fallback(n) / source-only / blocked(n stale)
 -- `no-out` is kept as a legacy alias for callers that still publish it.
 -- vim.g.aosp_nav = { status = "ready", jars = 774, root = "/aosp",
 --                    scope = "packages/modules/Connectivity"|nil,
@@ -91,6 +91,10 @@ function M.component()
   -- concern, while "no build outputs" is the reason there are no jars at all.
   if g.status == "source-only" or g.status == "no-out" then
     return "AOSP:src"
+  end
+  if g.status == "fallback" then
+    local scope = g.scope and ("@" .. g.scope) or ""
+    return string.format("AOSP:%d(bak)%s", g.jars or 0, scope)
   end
   if g.status == "blocked" or (g.blocked and g.blocked > 0) then
     return string.format("AOSP:%d stale", g.blocked)

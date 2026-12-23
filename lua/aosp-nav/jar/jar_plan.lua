@@ -508,9 +508,11 @@ end
 ---   generated = string[],          -- dirs from generated_module_dirs()
 ---   generated_proto = string[],    -- rel prefixes from generated_proto_prefixes()
 ---   generated_statslog = string[], -- rel prefixes from generated_statslog_prefixes()
+---   jar_root = string|nil,         -- base dir for jars outside root (backup jars)
 --- }
 ---@return string[] kept, integer dropped, integer kept_generated
 function M.drop_module_jars(jars, root, module_dirs, opts)
+  opts = opts or {}
   local generated = {}
   for _, d in ipairs(opts and opts.generated or {}) do
     generated[d] = true
@@ -532,11 +534,20 @@ function M.drop_module_jars(jars, root, module_dirs, opts)
     return jars, 0, 0
   end
   local base = pathutil.normalize(root)
+  local jar_base = opts.jar_root and pathutil.normalize(opts.jar_root) or base
   local kept = {}
   local dropped = 0
   local kept_generated = 0
   for _, j in ipairs(jars) do
-    local rel = pathutil.relative(base, pathutil.normalize(j)) or ""
+    local norm = pathutil.normalize(j)
+    local rel = pathutil.relative(base, norm)
+    if rel == nil and opts.jar_root then
+      local backup_rel = pathutil.relative(jar_base, norm)
+      if backup_rel ~= nil then
+        rel = INTERMEDIATES_PREFIX .. backup_rel
+      end
+    end
+    rel = rel or ""
     local own_dir = nil
     -- longest prefix wins when a selection contains both a parent and a child
     for _, p in ipairs(prefixes) do

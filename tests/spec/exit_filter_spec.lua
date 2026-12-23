@@ -181,4 +181,38 @@ t.describe("exit_filter", function()
     t.raw_eq(stats.skipped, 1)
     t.same_list(kept, { victim, other })
   end)
+
+  t.it("applies user exclude rules to backup jars outside root via opts.jar_root", function()
+    fresh()
+    local backup = "/backup/soong/.intermediates/foo/android_common/javac/stubs.jar"
+    local other = provider("other.jar")
+    local io_ = io_for({
+      [backup] = fake_jar({ "com/Foo" }),
+      [other] = fake_jar({ "com/Foo" }),
+    })
+    local cfg = config.merge({ exclude = { jars = { "^stubs\\.jar$" } } })
+    local kept, stats = exit_filter.apply({ backup, other }, ROOT, cfg, nil, {
+      io = io_,
+      jar_root = "/backup/soong/.intermediates",
+    })
+    t.raw_eq(stats.dropped, 1)
+    t.same_list(kept, { other })
+  end)
+
+  t.it("respects relative glob rules on backup jars rebased via jar_root", function()
+    fresh()
+    local backup = "/backup/soong/.intermediates/foo/android_common/javac/keep.jar"
+    local other = provider("other.jar")
+    local io_ = io_for({
+      [backup] = fake_jar({ "com/Foo" }),
+      [other] = fake_jar({ "com/Foo" }),
+    })
+    local cfg = config.merge({ exclude = { globs = { "^out/soong/.intermediates/foo/" } } })
+    local kept, stats = exit_filter.apply({ backup, other }, ROOT, cfg, nil, {
+      io = io_,
+      jar_root = "/backup/soong/.intermediates",
+    })
+    t.raw_eq(stats.dropped, 1)
+    t.same_list(kept, { other })
+  end)
 end)

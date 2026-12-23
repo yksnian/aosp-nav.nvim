@@ -35,6 +35,9 @@ end
 -- channel.config_base() 的首选, 这里在 require 任何模块之前钉死。
 if os.setenv then
   os.setenv("XDG_CONFIG_HOME", "/tmp/aosp-nav-e2e-config")
+  -- Isolate the default backup jar directory from any real ~/.usr/android_jars
+  -- on the developer machine (no manifest there means fallback stays off).
+  os.setenv("HOME", "/tmp/aosp-nav-e2e-home")
 end
 local KLS_DIR = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") or "") .. "/.config")
   .. "/kotlin-language-server"
@@ -5131,6 +5134,303 @@ t.describe("E2E: externally linked vendor ownership", function()
     t.falsy(sess_for(plain), "no session is started for the unrelated project")
     reset_opts_linked(nil)
     reset_tree_linked()
+  end)
+end)
+
+-- ------------------------------------------------- backup jar fallback --
+
+t.describe("E2E: cross-project backup jar fallback", function()
+  local session = require("aosp-nav.session")
+  local cli = require("aosp-nav.commands")
+  local diag = require("aosp-nav.diagnostics")
+  local ar = require("aosp-nav.android_root")
+  local fallback = require("aosp-nav.java.fallback_jars")
+  local S_ROOT = "/tmp/aosp-nav-e2e-fallback-checkout"
+  local B_DIR = "/tmp/aosp-nav-e2e-backup-jars"
+
+  local function write_file(p, content)
+    mkdirs(pathutil.parent(p))
+    local f = io.open(p, "w")
+    if f then
+      f:write(content or "")
+      f:close()
+    end
+  end
+
+  local function reset_env()
+    sh("rm -rf " .. S_ROOT .. " " .. B_DIR)
+    mkdirs(S_ROOT .. "/out/soong/.intermediates")
+    -- Only host variants: master's variant_rank rejects them all (own target jars = 0).
+    write_file(
+      pathutil.join(
+        S_ROOT,
+        "out/soong/.intermediates/frameworks/base/framework/linux_glibc_common/javac/framework-host.jar"
+      )
+    )
+    touch(S_ROOT .. "/out/soong/build.ninja")
+    mkdirs(S_ROOT .. "/frameworks/base/core/java/com/android/internal/util")
+    touch(S_ROOT .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java")
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    fallback._reset()
+    aosp_nav._clear_pinned_folders()
+    session._state().sessions[S_ROOT] = nil
+    aosp_nav.set_opts({
+      android_root = S_ROOT,
+      jar_fallback_dir = B_DIR,
+      log_level = "debug",
+    })
+    shim._cwd = S_ROOT
+  end
+
+  local function write_backup(digest, count, extra_jar)
+    sh("rm -rf " .. B_DIR)
+    local base = B_DIR .. "/soong/.intermediates"
+    local own = base .. "/frameworks/base/framework/android_common/javac/framework.jar"
+    local fb = base .. "/libcore/core-oj/android_common/combined/core-oj.jar"
+    write_file(own)
+    write_file(fb)
+    write_file(extra_jar or (base .. "/frameworks/base/other/android_common/javac/other.jar"))
+    write_file(
+      B_DIR .. "/manifest.json",
+      json.encode({
+        version = 1,
+        generated_at = "2026-01-01T00:00:00Z",
+        count = count or 3,
+        digest = digest or "digest-1",
+        source_root = "/tmp/aosp-nav-e2e-other-checkout",
+        source_stamp = 12345,
+      })
+    )
+    shim.shim.reset_stat_cache()
+    return {
+      own,
+      fb,
+      extra_jar or (base .. "/frameworks/base/other/android_common/javac/other.jar"),
+    }
+  end
+
+  local function restore()
+    session._state().sessions[S_ROOT] = nil
+    aosp_nav.set_opts({ log_level = "debug" })
+    shim.shim.reset_stat_cache()
+    ar._reset_memo()
+    fallback._reset()
+    aosp_nav._clear_pinned_folders()
+  end
+
+  t.it("uses backup jars only when own target jars are 0, and reports phase=fallback", function()
+    reset_env()
+    local expected = write_backup("digest-1", 3)
+    local sig = fallback.signature(B_DIR)
+    t.truthy(sig ~= nil)
+    session.run_for(S_ROOT)
+    local sess = session._state().sessions[S_ROOT]
+    t.truthy(sess ~= nil)
+    t.raw_eq(sess.phase, "fallback")
+    t.raw_eq(sess.jar_origin, "fallback")
+    t.raw_eq(sess.fallback_sig, sig)
+    t.expect(sess.jars).to_have_same_set(expected)
+    t.truthy(sess.settings_fragment and sess.settings_fragment.project.referencedLibraries)
+    t.raw_eq(#sess.settings_fragment.project.referencedLibraries, #expected)
+    t.truthy(sess.meta and sess.meta.source == "scan")
+    local cache = aosp_nav._store():read_cache(S_ROOT)
+    t.raw_eq(cache.jar_origin, "fallback")
+    t.raw_eq(cache.fallback_sig, sig)
+    -- diagnostics / health / status describe the fallback state
+    local rows = diag.collect({
+      cfg = function()
+        return aosp_nav._get_cfg()
+      end,
+      workspace_folders = function()
+        return { S_ROOT }
+      end,
+      root_for = function()
+        return S_ROOT
+      end,
+      effective_folder = function()
+        return S_ROOT
+      end,
+    })
+    local joined = {}
+    for _, r in ipairs(rows) do
+      joined[#joined + 1] = tostring(r.detail or "") .. " " .. tostring(r.full or "")
+    end
+    t.truthy(table.concat(joined, "\n"):find("fallback (backup jars)", 1, true))
+    t.truthy(table.concat(joined, "\n"):find("[backup]", 1, true))
+    t.falsy(table.concat(joined, "\n"):find("source-only (no build outputs)", 1, true))
+    restore()
+  end)
+
+  t.it("a settled fallback session survives repeated triggers without clearing state", function()
+    reset_env()
+    local first = write_backup("digest-1", 3)
+    session.run_for(S_ROOT)
+    local sess = session._state().sessions[S_ROOT]
+    t.raw_eq(sess.phase, "fallback")
+    t.expect(sess.jars).to_have_same_set(first)
+    local first_sig = sess.fallback_sig
+
+    -- No manual session clear: the second trigger must hit settled()'s
+    -- fallback branch (active_fallback_sig must be a local, not a global nil).
+    session.run_for(S_ROOT)
+    local repeated = session._state().sessions[S_ROOT]
+    t.raw_eq(repeated.phase, "fallback")
+    t.expect(repeated.jars).to_have_same_set(first)
+    t.truthy(session.ready_settings(S_ROOT, S_ROOT) ~= nil, "ready_settings on a settled fallback")
+    t.truthy(
+      session.cached_java_settings(S_ROOT, S_ROOT) ~= nil,
+      "cached_java_settings on a settled fallback"
+    )
+
+    -- A changed backup signature makes settled() false and forces a rescan.
+    local second = write_backup(
+      "digest-2",
+      3,
+      B_DIR .. "/soong/.intermediates/libcore/new/android_common/javac/new.jar"
+    )
+    session.run_for(S_ROOT)
+    local updated = session._state().sessions[S_ROOT]
+    t.raw_eq(updated.phase, "fallback")
+    t.expect(updated.jars).to_have_same_set(second)
+    t.truthy(updated.fallback_sig ~= first_sig, "the new digest is recorded")
+    restore()
+  end)
+
+  t.it("upgrades to ready with own target jars once the checkout builds", function()
+    reset_env()
+    write_backup("digest-1", 3)
+    session.run_for(S_ROOT)
+    t.raw_eq(session._state().sessions[S_ROOT].phase, "fallback")
+    local own = pathutil.join(
+      S_ROOT,
+      "out/soong/.intermediates/frameworks/base/framework/android_common/javac/framework.jar"
+    )
+    write_file(own)
+    sh("touch -d '+2 seconds' " .. S_ROOT .. "/out/soong/build.ninja")
+    shim.shim.reset_stat_cache()
+    session._state().sessions[S_ROOT] = nil
+    session.run_for(S_ROOT)
+    local sess = session._state().sessions[S_ROOT]
+    t.raw_eq(sess.phase, "ready")
+    t.raw_eq(sess.jar_origin, "own")
+    t.same_list(sess.jars, { own })
+    restore()
+  end)
+
+  t.it("rescans when the backup manifest digest changes", function()
+    reset_env()
+    local first = write_backup("digest-1", 3)
+    session.run_for(S_ROOT)
+    t.raw_eq(session._state().sessions[S_ROOT].phase, "fallback")
+    t.expect(session._state().sessions[S_ROOT].jars).to_have_same_set(first)
+    local second = write_backup(
+      "digest-2",
+      3,
+      B_DIR .. "/soong/.intermediates/libcore/new/android_common/javac/new.jar"
+    )
+    t.truthy(fallback.signature(B_DIR) ~= nil)
+    session._state().sessions[S_ROOT] = nil
+    session.run_for(S_ROOT)
+    local sess = session._state().sessions[S_ROOT]
+    t.raw_eq(sess.phase, "fallback")
+    t.expect(sess.jars).to_have_same_set(second)
+    restore()
+  end)
+
+  t.it("stays source-only when no backup manifest exists", function()
+    reset_env()
+    -- jars without manifest: legacy directory, deliberately ignored
+    write_file(
+      B_DIR .. "/soong/.intermediates/frameworks/base/framework/android_common/javac/framework.jar"
+    )
+    t.raw_eq(fallback.signature(B_DIR), nil)
+    session.run_for(S_ROOT)
+    local sess = session._state().sessions[S_ROOT]
+    t.raw_eq(sess.phase, "source-only")
+    t.raw_eq(#sess.jars, 0)
+    restore()
+  end)
+
+  t.it("panel c action collects jars into the backup dir via the shell script", function()
+    reset_env()
+    -- A source checkout with real target jars to collect from.
+    local donor = "/tmp/aosp-nav-e2e-donor"
+    sh("rm -rf " .. donor)
+    mkdirs(donor .. "/out/soong/.intermediates")
+    touch(donor .. "/out/soong/build.ninja")
+    write_file(
+      donor
+        .. "/out/soong/.intermediates/frameworks/base/framework/android_common/javac/framework.jar"
+    )
+    write_file(
+      donor .. "/out/soong/.intermediates/libcore/core-oj/android_common/combined/core-oj.jar"
+    )
+    write_file(
+      donor .. "/out/soong/.intermediates/libcore/core-oj/linux_glibc_common/javac/host.jar"
+    )
+    aosp_nav.set_opts({ android_root = donor, jar_fallback_dir = B_DIR, log_level = "debug" })
+    shim._cwd = donor
+    shim.shim.reset_stat_cache()
+    -- Drive the real collect path through a synchronous vim.system shim.
+    local saved_system = vim.system
+    vim.system = function(cmd, _opts, cb)
+      local out = "/tmp/aosp-nav-e2e-collect.out"
+      local err = "/tmp/aosp-nav-e2e-collect.err"
+      local line = string.format("%q %q %q %q > %q 2> %q", cmd[1], cmd[2], cmd[3], cmd[4], out, err)
+      local ok = sh(line)
+      local f = io.open(out, "r")
+      local stdout = f and f:read("*a") or ""
+      if f then
+        f:close()
+      end
+      local ef = io.open(err, "r")
+      local stderr = ef and ef:read("*a") or ""
+      if ef then
+        ef:close()
+      end
+      cb({ code = ok and 0 or 1, stdout = stdout, stderr = stderr })
+      return {
+        wait = function()
+          return { code = ok and 0 or 1, stdout = stdout, stderr = stderr }
+        end,
+      }
+    end
+    local started = cli.collect_fallback_jars()
+    vim.system = saved_system
+    t.raw_eq(started, true, "panel c action started collection")
+    t.truthy(fallback.signature(B_DIR) ~= nil, "collection wrote a manifest")
+    local info = fallback.source_info(B_DIR)
+    t.raw_eq(info.count, 2, "host variants excluded, own+fallback buckets kept")
+    t.raw_eq(info.source_root, donor)
+    shim.shim.reset_stat_cache()
+    local async = require("aosp-nav.infra.async")
+    local scanned
+    async.run(function()
+      return fallback.scan(
+        B_DIR,
+        require("aosp-nav.defaults").defaults,
+        require("aosp-nav.core.filters").FilterEngine.new({})
+      )
+    end, function(result)
+      scanned = result
+    end)
+    t.truthy(scanned ~= nil and #scanned.jars == 2)
+    -- Failure must not destroy the previous destination.
+    local prev_sig = fallback.signature(B_DIR)
+    vim.system = function(_cmd, _opts, cb)
+      cb({ code = 1, stdout = "", stderr = "simulated failure" })
+      return {
+        wait = function()
+          return { code = 1 }
+        end,
+      }
+    end
+    cli.collect_fallback_jars()
+    vim.system = saved_system
+    t.raw_eq(fallback.signature(B_DIR), prev_sig, "a failed collect preserves the old manifest")
+    sh("rm -rf " .. donor)
+    restore()
   end)
 end)
 

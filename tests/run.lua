@@ -57,6 +57,7 @@ local specs = {
   "spec.index_cache_spec",
   "spec.closure_spec",
   "spec.jar_plan_spec",
+  "spec.fallback_jars_spec",
   "spec.source_roots_plan_spec",
   "spec.source_paths_spec",
   "spec.clangd_args_spec",

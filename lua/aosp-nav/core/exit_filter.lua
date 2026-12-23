@@ -26,8 +26,15 @@ end
 
 ---Mimic the scanner's module_name: the directory segment left of the
 ---android_common(_apexNN) variant, with a trailing .impl stripped.
-local function module_name(abs, root)
+---`jar_root` lets backup jars outside `root` use the same relative rules.
+local function module_name(abs, root, jar_root)
   local rel = root and pathutil.relative(root, abs) or nil
+  if rel == nil and jar_root then
+    local backup_rel = pathutil.relative(jar_root, abs)
+    if backup_rel ~= nil then
+      rel = "out/soong/.intermediates/" .. backup_rel
+    end
+  end
   local comps = {}
   for seg in (rel or abs):gmatch("[^/]+") do
     comps[#comps + 1] = seg
@@ -55,9 +62,11 @@ end
 ---@param root string AOSP root
 ---@param cfg table resolved plugin config
 ---@param log function|nil warning sink
----@param opts table|nil { io = injected IO table }
+---@param opts table|nil { io = injected IO table, jar_root = base dir for jars outside root }
 ---@return string[] jars, table stats { dropped, skipped, proofs }
 function M.apply(jars, root, cfg, log, opts)
+  opts = opts or {}
+  local jar_root = opts.jar_root and pathutil.normalize(opts.jar_root) or nil
   local warn = function(msg)
     if log then
       log(msg)
@@ -70,8 +79,17 @@ function M.apply(jars, root, cfg, log, opts)
   local engine = filters.FilterEngine.new(user, warn)
   local candidates, others = {}, {}
   for _, j in ipairs(jars) do
-    local rel = pathutil.relative(root, j) or j
-    if engine:hit({ abs_path = j, rel_path = rel, module_name = module_name(j, root) }) then
+    local rel = pathutil.relative(root, j)
+    if rel == nil and jar_root then
+      local backup_rel = pathutil.relative(jar_root, j)
+      if backup_rel ~= nil then
+        rel = "out/soong/.intermediates/" .. backup_rel
+      end
+    end
+    rel = rel or j
+    if
+      engine:hit({ abs_path = j, rel_path = rel, module_name = module_name(j, root, jar_root) })
+    then
       candidates[#candidates + 1] = j
     else
       others[#others + 1] = j

@@ -42,6 +42,7 @@ local selector = require("aosp-nav.core.selector")
 local jar_plan = require("aosp-nav.jar.jar_plan")
 local mi = require("aosp-nav.jar.module_index")
 local source_paths = require("aosp-nav.java.source_paths")
+local fallback_jars = require("aosp-nav.java.fallback_jars")
 local agg_roots = require("aosp-nav.java.aggregate_roots")
 local module_selection = require("aosp-nav.java.module_selection")
 local jdtls_channel = require("aosp-nav.java.jdtls_channel")
@@ -328,6 +329,18 @@ local function build_stamp(root)
   return math.max(n, d)
 end
 
+---Signature of the configured backup jar directory (nil when disabled or
+---no manifest exists). `build_stamp` below stays strictly about this checkout
+---so building own target jars always upgrades a fallback session.
+---Declared BEFORE settled() so the closure captures this local, not a global.
+local function active_fallback_sig()
+  local cfg = S.deps and S.deps.cfg and S.deps.cfg() or nil
+  if cfg == nil or cfg.jar_fallback_dir == nil or cfg.jar_fallback_dir == false then
+    return nil
+  end
+  return fallback_jars.signature(cfg.jar_fallback_dir)
+end
+
 ---A session whose plan has been applied and needs no re-scan. `ready` is
 ---unconditionally settled; `source-only` is settled ONLY while the build
 ---stamp is unchanged — building out/ flips the stamp (nil -> number), so the
@@ -341,7 +354,52 @@ settled = function(sess)
   if sess.phase == "ready" then
     return true
   end
-  return sess.phase == "source-only" and build_stamp(sess.checkout) == sess.source_only_stamp
+  if sess.phase == "source-only" then
+    return build_stamp(sess.checkout) == sess.source_only_stamp
+  end
+  if sess.phase == "fallback" then
+    return sess.fallback_sig ~= nil
+      and build_stamp(sess.checkout) == sess.source_only_stamp
+      and active_fallback_sig() == sess.fallback_sig
+  end
+  return false
+end
+
+---Base dir of backup Soong jars, used to rebase them for module-jar exclusion.
+local function fallback_jar_root(cfg)
+  if cfg == nil or type(cfg.jar_fallback_dir) ~= "string" or cfg.jar_fallback_dir == "" then
+    return nil
+  end
+  return pathutil.join(cfg.jar_fallback_dir, "soong/.intermediates")
+end
+
+---Copy an options table and attach the backup jar base dir (without mutating
+---the caller-owned table).
+local function with_fallback_jar_root(opts, cfg)
+  local out = {}
+  for k, v in pairs(opts or {}) do
+    out[k] = v
+  end
+  out.jar_root = fallback_jar_root(cfg)
+  return out
+end
+
+---Invalidate every in-memory fallback artifact after a successful collection.
+---Disk caches are invalidated on the next read by the new fallback_sig key.
+function M.invalidate_fallback()
+  S.epoch = (S.epoch or 0) + 1
+  fallback_jars.invalidate()
+  if S.deps and S.deps.store and S.deps.store.invalidate_cache then
+    S.deps.store:invalidate_cache()
+  end
+  for _, sess in pairs(S.sessions) do
+    if sess.phase == "fallback" or sess.jar_origin == "fallback" then
+      sess.phase = "idle"
+      sess.jars = {}
+      sess.fallback_sig = nil
+      sess.jar_origin = nil
+    end
+  end
 end
 
 ---The first workspace folder that lies INSIDE `root` (or equals it).
@@ -1201,13 +1259,14 @@ end
 ---an invalid jar cache must still produce the start-only fragment (no jars).
 ---The async eclipse-guard `rg` scan reports the same pattern SET in a
 ---different order on each process, so exclusions are hashed sorted.
-local function settings_base_key(root, cfg, fhash, stamp, cache_ok)
+local function settings_base_key(root, cfg, fhash, stamp, cache_ok, fallback_sig)
   local ok, encoded = pcall(json.encode, {
     version = SETTINGS_CACHE_VERSION,
     root = root,
     filters = fhash,
     stamp = stamp,
     cache_ok = cache_ok and true or false,
+    fallback_sig = fallback_sig,
     guard = sorted_copy(cfg._guard_exclusions),
     source_roots = cfg.source_roots or {},
   })
@@ -1354,8 +1413,9 @@ local function settings_inputs(checkout, module_root)
   local fhash = cache_model.filters_hash(ex)
   local cache = S.deps.store:read_cache(checkout)
   local stamp = build_stamp(checkout)
+  local fb_sig = active_fallback_sig()
   local cache_ok = cache ~= nil
-    and cache_model.is_cache_valid(cache, cache_model.CACHE_VERSION, fhash, stamp)
+    and cache_model.is_cache_valid(cache, cache_model.CACHE_VERSION, fhash, stamp, fb_sig)
   local jars = cache_ok and cache.jars or nil
   if jars ~= nil and #jars == 0 then
     jars = nil
@@ -1385,7 +1445,8 @@ local function settings_inputs(checkout, module_root)
     root_window = root_window,
     modules = modules,
     explicit = explicit,
-    base = settings_base_key(checkout, cfg, fhash, stamp, cache_ok),
+    fallback_sig = fb_sig,
+    base = settings_base_key(checkout, cfg, fhash, stamp, cache_ok, fb_sig),
     scope = settings_scope_key(checkout, module_root, modules),
   }
 end
@@ -1532,11 +1593,14 @@ function M.cached_java_settings(checkout, module_root)
       plan_jars,
       checkout,
       injected,
-      generated_opts_for(load_index, injected)
+      with_fallback_jar_root(generated_opts_for(load_index, injected), cfg)
     )
   end
   if plan_jars ~= nil then
-    plan_jars = exit_filter.apply(plan_jars, checkout, cfg, log, { io = io_ })
+    plan_jars = exit_filter.apply(plan_jars, checkout, cfg, log, {
+      io = io_,
+      jar_root = fallback_jar_root(cfg),
+    })
     if plan ~= nil and plan.mode == "closure" then
       selector.apply_dir_priority(plan_jars, defaults_mod.defaults)
     end
@@ -1627,11 +1691,18 @@ function M._scan_root(checkout, module_root)
   local stats = nil
   local cache = store:read_cache(root)
   local stamp = build_stamp(root)
-  if cache and cache_model.is_cache_valid(cache, cache_model.CACHE_VERSION, fhash, stamp) then
+  local fallback_sig = active_fallback_sig()
+  if
+    cache
+    and cache_model.is_cache_valid(cache, cache_model.CACHE_VERSION, fhash, stamp, fallback_sig)
+  then
     verify = walk.verify_jars(cache.jars)
     if verify.missing == 0 then
       jars = cache.jars
       from_cache = true
+      sess.jar_origin = cache.jar_origin or "own"
+      sess.fallback_sig = cache.fallback_sig
+      sess.source_only_stamp = stamp
     else
       log(
         string.format(
@@ -1770,6 +1841,42 @@ function M._scan_root(checkout, module_root)
           source_only = true
         end
       end
+      -- Strict fallback: only when this checkout has ZERO target jars in its
+      -- own out/. Never mix backup jars with a partial own build (different
+      -- Android versions in one classpath would make type resolution order-
+      -- dependent). A backup directory without a manifest has no signature
+      -- and is ignored.
+      local fb_hit = false
+      if source_only and fallback_sig ~= nil then
+        local fb = async.await(function(cb)
+          async.run(
+            function()
+              return fallback_jars.scan(
+                cfg.jar_fallback_dir,
+                defaults,
+                filters_mod.FilterEngine.new(ex, log),
+                {
+                  on_dirs = function(n)
+                    if deps.status then
+                      deps.status.set(root, "scanning", 0, string.format("%d backup dirs", n))
+                    end
+                  end,
+                }
+              )
+            end,
+            cb,
+            function(err)
+              log("[aosp-nav] backup jar scan failed: " .. tostring(err))
+            end
+          )
+        end)
+        if fb ~= nil and fb.jars and #fb.jars > 0 then
+          jars = fb.jars
+          stats = fb.stats
+          fb_hit = true
+          source_only = false
+        end
+      end
       -- :AospReset may have landed while the jar scan yielded above (or while
       -- the cache probe was pending). BEFORE any write-back: the old code only
       -- checked the epoch near the end, so a reset in this window let the dead
@@ -1790,7 +1897,11 @@ function M._scan_root(checkout, module_root)
               .. "build the tree (lunch + m) for cross-module jar navigation."
           )
         end
-      else
+      elseif fb_hit then
+        sess.phase = "fallback"
+        sess.source_only_stamp = stamp
+        sess.fallback_sig = fallback_sig
+        sess.jar_origin = "fallback"
         selector.apply_dir_priority(jars, defaults)
         store:write_cache(root, {
           version = cache_model.CACHE_VERSION,
@@ -1798,6 +1909,20 @@ function M._scan_root(checkout, module_root)
           generated_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
           jars = jars,
           build_mtime_ms = stamp,
+          jar_origin = "fallback",
+          fallback_sig = fallback_sig,
+        })
+      else
+        sess.jar_origin = "own"
+        selector.apply_dir_priority(jars, defaults)
+        store:write_cache(root, {
+          version = cache_model.CACHE_VERSION,
+          filters_hash = fhash,
+          generated_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+          jars = jars,
+          build_mtime_ms = stamp,
+          jar_origin = "own",
+          fallback_sig = nil,
         })
       end
     end
@@ -1866,6 +1991,7 @@ function M._scan_root(checkout, module_root)
       import_exclusions = cfg._guard_exclusions or {},
       load_index = load_index,
       source_only = source_only,
+      jar_root = fallback_jar_root(cfg),
     })
     jars = plan.jars
     sess.jars = jars
@@ -1942,8 +2068,12 @@ function M._scan_root(checkout, module_root)
           end
         end
       end
-      local kept, own_dropped, own_kept =
-        jar_plan.drop_module_jars(jars, root, injected, generated_opts_for(load_index, injected))
+      local kept, own_dropped, own_kept = jar_plan.drop_module_jars(
+        jars,
+        root,
+        injected,
+        with_fallback_jar_root(generated_opts_for(load_index, injected), cfg)
+      )
       if own_dropped > 0 then
         jars = kept
         sess.jars = kept
@@ -1965,7 +2095,10 @@ function M._scan_root(checkout, module_root)
     -- Final exit gate: user excludes (never the built-in defaults) apply to
     -- the closure/fallback result too. sess.plan.jars is updated so the panel
     -- and the rescan summary describe the list that is actually injected.
-    local filtered, exit_stats = exit_filter.apply(jars, root, cfg, log, { io = io_ })
+    local filtered, exit_stats = exit_filter.apply(jars, root, cfg, log, {
+      io = io_,
+      jar_root = fallback_jar_root(cfg),
+    })
     if exit_stats.dropped > 0 then
       jars = filtered
       sess.jars = jars
@@ -2011,7 +2144,7 @@ function M._scan_root(checkout, module_root)
       -- its jdtls opts hook while the first Java buffer opens.
       save_start_settings(
         root,
-        settings_base_key(root, cfg, fhash, stamp, true),
+        settings_base_key(root, cfg, fhash, stamp, true, fallback_sig),
         settings_scope_key(checkout, module_root, modules),
         sess.settings_fragment,
         jars,
@@ -2096,8 +2229,18 @@ function M._scan_root(checkout, module_root)
       deps.status.set(root, "source-only", 0)
       deps.status.set_blocked(guard.get_blocked_count())
     end
+  elseif sess.jar_origin == "fallback" then
+    -- Backup jars are a distinct phase: settled() still compares the own-tree
+    -- build stamp so compiling target jars upgrades the session to ready.
+    sess.phase = "fallback"
+    notify_reset(root, "scan-failed")
+    if deps.status then
+      deps.status.set(root, "fallback", #jars, from_cache and "cached" or "scan")
+      deps.status.set_blocked(guard.get_blocked_count())
+    end
   else
     sess.phase = "ready"
+    sess.jar_origin = sess.jar_origin or "own"
     notify_reset(root, "scan-failed") -- a recovered tree may fail again later
     if deps.status then
       deps.status.set(root, "ready", #jars, from_cache and "cached" or "scan")
@@ -2173,6 +2316,13 @@ function M.rescan(module_root, cb)
           string.format(
             "[aosp-nav] source-only: no build outputs; %d source root(s) injected — build the tree for jar navigation",
             n
+          )
+        )
+      elseif cb and sess and sess.phase == "fallback" then
+        cb(
+          string.format(
+            "[aosp-nav] fallback: no target jars in this checkout; %d backup jar(s) injected",
+            #sess.jars
           )
         )
       elseif cb and sess and sess.plan then
