@@ -211,13 +211,7 @@ function M.collect(D)
     if type(cfg.jar_fallback_dir) == "string" and cfg.jar_fallback_dir ~= "" then
       detail = detail .. " from " .. cfg.jar_fallback_dir
     end
-    row(
-      nil,
-      "build outputs",
-      detail,
-      "build the android source tree, or press C to re-collect backups",
-      "General"
-    )
+    row(nil, "build outputs", detail, "build the android source tree", "General")
   end
 
   -- window scope (the VS Code workspace-folder counterpart): it, not the
