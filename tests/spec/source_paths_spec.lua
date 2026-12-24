@@ -5,6 +5,10 @@
 local t = require("t")
 local sp = require("aosp-nav.java.source_paths")
 local mi = require("aosp-nav.jar.module_index")
+local ic = require("aosp-nav.jar.index_cache")
+local json = require("aosp-nav.infra.json")
+
+ic._set_codec(json)
 
 local ROOT = "/aosp"
 local FOLDER = "/aosp/frameworks/base/core/java"
@@ -513,5 +517,70 @@ t.describe("java.source_paths: aggregate window leaves own roots to java_roots_u
     local r = sp.collect_desired(cfg, CHECKOUT, AGG, nil, io_, load_index, nil, FILE_ALIAS)
     t.same_list(r.rel_paths, { "frameworks/base/java" })
     t.truthy(contains(r.abs_paths, OWN))
+  end)
+end)
+
+-- own out -> backup fallback: sourcePaths must remain identical even though
+-- the raw index has disappeared. The strict jar loader must still reject it.
+t.describe("java.source_paths: compact index stability across fallback", function()
+  t.it("keeps the same roots while strict jar loading returns nil", function()
+    mi._reset_cache()
+    local window = "/aosp/frameworks/base"
+    local entries = {
+      ["fw"] = {
+        path = { "frameworks/base" },
+        srcs = {
+          "frameworks/base/core/java/android/app/FakeActivity.java",
+          "frameworks/base/services/core/java/android/app/FakeService.java",
+        },
+        jars = { "out/fw.jar" },
+      },
+    }
+    local payload = ic.encode(mi.build_index(entries), { deps_m = 10, ninja_m = 20 })
+    local own = true
+    local io_ = {
+      is_dir = function()
+        return true
+      end,
+      read_file = function()
+        return own and json.encode(entries) or nil
+      end,
+      decode = json.decode,
+      stat = function()
+        if own then
+          return { mtime_ms = 10 }
+        end
+        return nil
+      end,
+    }
+    local opts = {
+      compact_read = function()
+        return payload
+      end,
+      compact_write = function()
+        error("source-path fallback must not write the compact cache")
+      end,
+    }
+    local modules = mi.auto_modules_for_folder(
+      mi.load_index(ROOT, nil, io_.read_file, io_.decode, io_.stat, opts),
+      ROOT,
+      window,
+      {}
+    )
+    local before = sp.collect_desired({ source_roots = {} }, ROOT, window, modules, io_, function()
+      return mi.load_index(ROOT, nil, io_.read_file, io_.decode, io_.stat, opts)
+    end)
+    own = false
+    local after = sp.collect_desired({ source_roots = {} }, ROOT, window, modules, io_, function()
+      return mi.load_index(ROOT, nil, io_.read_file, io_.decode, io_.stat, {
+        compact_read = opts.compact_read,
+        compact_write = opts.compact_write,
+        allow_stale_compact = true,
+      })
+    end)
+    t.same_list(after.rel_paths, before.rel_paths)
+    t.raw_eq(#after.rel_paths, 2)
+    t.falsy(after.no_index)
+    t.falsy(mi.load_index(ROOT, nil, io_.read_file, io_.decode, io_.stat, opts))
   end)
 end)

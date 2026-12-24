@@ -847,13 +847,13 @@ t.describe("E2E: setup + java session", function()
       AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
       "java"
     )
-    -- Derive (or reuse) the v4 fragment and confirm it carries the live
+    -- Derive (or reuse) the v5 fragment and confirm it carries the live
     -- inputs needed to restore a session without re-deriving them.
     session._state().sessions[AOSP] = nil
     t.truthy(aosp_nav.jdtls_settings(AOSP))
     local I = session._settings_inputs(AOSP)
     local record = aosp_nav._store():read_settings(AOSP, I.scope)
-    t.raw_eq(record.version, 4, "the fragment was upgraded to v4")
+    t.raw_eq(record.version, 5, "the fragment was upgraded to v5")
     t.truthy(#record.jars > 0 and #record.sp > 0, "jars and source roots are persisted")
 
     local counts = { index = 0, decode = 0, plan = 0, linked = 0 }

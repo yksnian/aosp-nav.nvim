@@ -133,6 +133,15 @@ t.describe("jar/index_cache encode/decode", function()
     t.eq(got.module_count, 3)
   end)
 
+  t.it("allows stale compact only for sourcePaths when both current stamps are absent", function()
+    local text = ic.encode(built(), STAMPS)
+    t.falsy(ic.decode(text, {}, { allow_stale_compact = false }))
+    t.truthy(ic.decode(text, {}, { allow_stale_compact = true }))
+    t.falsy(ic.decode(text, { deps_m = 1001 }, { allow_stale_compact = true }))
+    t.falsy(ic.decode(text, { ninja_m = 901 }, { allow_stale_compact = true }))
+    t.falsy(ic.decode(text, { deps_m = 1001, ninja_m = 901 }, { allow_stale_compact = true }))
+  end)
+
   t.it("the encoder is genuinely sliced", function()
     local step, result = ic.encoder(built(), STAMPS)
     local calls = 0
@@ -189,6 +198,39 @@ t.describe("module_index.load_index compact cache", function()
     end, stat, opts)
     t.eq(decodes, 1)
     t.eq(got.module_count, 3)
+  end)
+
+  t.it("a stale source-path hit never pollutes the strict process cache", function()
+    mi._reset_cache()
+    local opts, holder = cache_opts(ic.encode(built(), STAMPS))
+    opts.allow_stale_compact = true
+    local logs = {}
+    local got = mi.load_index(ROOT, function(msg)
+      logs[#logs + 1] = msg
+    end, function()
+      error("raw index must not be read")
+    end, function()
+      return nil
+    end, function()
+      return nil
+    end, opts)
+    t.truthy(got)
+    t.truthy(table.concat(logs, "\n"):find("source-path stability", 1, true))
+    local writes = 0
+    opts.compact_write = function()
+      writes = writes + 1
+    end
+    local strict_opts = cache_opts(holder.text)
+    local strict = mi.load_index(ROOT, nil, function()
+      return nil
+    end, function()
+      return nil
+    end, function()
+      return nil
+    end, strict_opts)
+    t.falsy(strict, "strict jar loader cannot observe the stale source-path index")
+    t.eq(writes, 0, "a stale hit never rewrites the compact cache")
+    t.eq(holder.text, ic.encode(built(), STAMPS), "the existing compact payload is preserved")
   end)
 
   t.it("no compact IO keeps the legacy behaviour", function()

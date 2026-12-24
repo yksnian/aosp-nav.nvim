@@ -1246,7 +1246,9 @@ end
 
 -- Version of the derived start-settings fragment stored on disk. Bump when
 -- build_settings() changes shape so old fragments are never replayed.
-local SETTINGS_CACHE_VERSION = 4
+-- v5 invalidates v4 fallback fragments whose sourcePaths were not stabilized
+-- across own-out and backup-index states.
+local SETTINGS_CACHE_VERSION = 5
 
 local function sorted_copy(list)
   local out = {}
@@ -1409,6 +1411,21 @@ local function compact_index_opts(root)
   }
 end
 
+---SourcePaths may reuse the checkout's last compact index after out is removed.
+---Jar closure callers always use compact_index_opts directly (strict stamps).
+local function source_index_opts(root, allow_stale)
+  local opts = compact_index_opts(root)
+  if opts == nil or allow_stale ~= true then
+    return opts
+  end
+  local source_opts = {}
+  for k, v in pairs(opts) do
+    source_opts[k] = v
+  end
+  source_opts.allow_stale_compact = true
+  return source_opts
+end
+
 ---Cheap inputs shared by the start-settings decision and the derivation.
 ---Nothing here touches the soong index: stats, small JSON reads and the
 ---(memoized) symlink map only.
@@ -1452,6 +1469,7 @@ local function settings_inputs(checkout, module_root)
     modules = modules,
     explicit = explicit,
     fallback_sig = fb_sig,
+    jar_origin = cache_ok and cache.jar_origin or nil,
     base = settings_base_key(checkout, cfg, fhash, stamp, cache_ok, fb_sig),
     scope = settings_scope_key(checkout, module_root, modules),
   }
@@ -1535,6 +1553,16 @@ function M.cached_java_settings(checkout, module_root)
       compact_index_opts(checkout)
     )
   end
+  local source_load_index = function()
+    return mi.load_index(
+      checkout,
+      log,
+      io_.read_file,
+      io_.decode,
+      io_.stat,
+      source_index_opts(checkout, I.jar_origin == "fallback")
+    )
+  end
 
   -- Source roots are relative to module_root; jars/index stay anchored at
   -- checkout. jdt.ls consumes these paths when it CREATES the project.
@@ -1547,7 +1575,7 @@ function M.cached_java_settings(checkout, module_root)
       folder,
       modules,
       io_,
-      load_index,
+      source_load_index,
       function() end,
       S.deps.current_file and S.deps.current_file(checkout) or nil
     )
@@ -1991,6 +2019,16 @@ function M._scan_root(checkout, module_root)
     local load_index = function()
       return mi.load_index(root, log, read_index, io_.decode, io_.stat, compact_index_opts(root))
     end
+    local source_load_index = function()
+      return mi.load_index(
+        root,
+        log,
+        read_index,
+        io_.decode,
+        io_.stat,
+        source_index_opts(root, sess.phase == "fallback")
+      )
+    end
     plan = jar_plan.compute_injected_jars(root, jar_selection or {}, jars, log, {
       io = io_,
       folder = window_folder,
@@ -2042,7 +2080,7 @@ function M._scan_root(checkout, module_root)
         window_folder,
         modules,
         io_,
-        load_index,
+        source_load_index,
         log,
         deps.current_file and deps.current_file(root) or nil
       )

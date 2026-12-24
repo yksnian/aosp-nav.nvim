@@ -657,7 +657,7 @@ t.describe("state Store scope settings", function()
     os.execute("rm -rf '" .. tmp .. "'")
   end)
 
-  t.it("v4 fragment records round-trip jars and absolute source roots", function()
+  t.it("v5 fragment records round-trip jars and absolute source roots", function()
     local s = setup_store()
     local root, scope = "/aosp", "v2"
     s:write_settings(root, {
@@ -668,7 +668,7 @@ t.describe("state Store scope settings", function()
       sp = { "/aosp/frameworks/base/core/java", "/aosp/libcore/ojluni/src/main/java" },
     }, scope)
     local c = s:read_settings(root, scope)
-    t.raw_eq(c.version, 4, "the store stamps the fragment version centrally")
+    t.raw_eq(c.version, 5, "the store stamps the fragment version centrally")
     t.raw_eq(c.key, "base")
     t.raw_eq(c.scope, scope)
     t.same_list(c.jars, { "/aosp/out/framework.jar", "/aosp/out/core-oj.jar" })
@@ -679,7 +679,7 @@ t.describe("state Store scope settings", function()
     os.execute("rm -rf '" .. tmp .. "'")
   end)
 
-  t.it("cached_start_settings rejects v1 fragments and accepts v3", function()
+  t.it("cached_start_settings rejects v1 and v4 fragments and accepts v5", function()
     local s = setup_store()
     local session = require("aosp-nav.session")
     session.init({ store = s })
@@ -693,6 +693,19 @@ t.describe("state Store scope settings", function()
       sp = { "/aosp/core/java" },
     })
     t.raw_eq(session._cached_start_settings(root, base, scope), nil, "v1 is a cache miss")
+    require("aosp-nav.state")._write_json_file(s:settings_file(root, scope), {
+      version = 4,
+      key = base,
+      scope = scope,
+      settings = { java = { project = { sourcePaths = { "core/java" } } } },
+      jars = { "/aosp/out/framework.jar" },
+      sp = { "/aosp/core/java" },
+    })
+    t.raw_eq(
+      session._cached_start_settings(root, base, scope),
+      nil,
+      "v4 fallback fragments are stale"
+    )
     s:write_settings(root, {
       key = base,
       scope = scope,
@@ -701,7 +714,7 @@ t.describe("state Store scope settings", function()
       sp = { "/aosp/core/java" },
     }, scope)
     local c = session._cached_start_settings(root, base, scope)
-    t.truthy(c ~= nil, "v3 is a hit")
+    t.truthy(c ~= nil, "v5 is a hit")
     t.same_list(c.jars, { "/aosp/out/framework.jar" })
     t.same_list(c.sp, { "/aosp/core/java" })
     os.execute("rm -rf '" .. tmp .. "'")
@@ -725,7 +738,7 @@ t.describe("state Store scope settings", function()
       starved = 2,
     })
     local c = s:read_settings(root, scope)
-    t.raw_eq(c.version, 4)
+    t.raw_eq(c.version, 5)
     t.raw_eq(c.pmode, "closure", "the jar-plan mode survives the save/read round-trip")
     t.raw_eq(c.skipped_outside, 4)
     t.raw_eq(c.dropped, 7)

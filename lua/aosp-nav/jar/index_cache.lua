@@ -168,7 +168,10 @@ end
 
 ---Rebuild the derived index from the compact form. nil on any stamp / version
 ---or shape mismatch, so the caller falls back to the real JSON decode.
-function M.decode(text, stamps)
+---`opts.allow_stale_compact` is exclusively for sourcePaths stability when
+---both current build stamps are absent (backup-jar fallback). It must never be
+---used for jar dependency closure: those callers require the current index.
+function M.decode(text, stamps, opts)
   if codec == nil or type(text) ~= "string" or text == "" then
     return nil
   end
@@ -178,7 +181,13 @@ function M.decode(text, stamps)
   end
   stamps = stamps or {}
   if p[2] ~= stamp_str(stamps.deps_m) or p[3] ~= stamp_str(stamps.ninja_m) then
-    return nil
+    local allow_stale = opts ~= nil
+      and opts.allow_stale_compact == true
+      and stamps.deps_m == nil
+      and stamps.ninja_m == nil
+    if not allow_stale then
+      return nil
+    end
   end
   local pool, mods, order, roots_payload = p[4], p[5], p[6], p[7]
   if type(pool) ~= "table" or type(mods) ~= "table" or type(order) ~= "table" then

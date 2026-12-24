@@ -70,7 +70,7 @@ local function run_scan(fragment, fn, extras)
   local inputs = session._settings_inputs(ROOT)
   if fragment ~= nil then
     fragment_record = {
-      version = 4,
+      version = extras and extras.version or 5,
       key = inputs.base,
       scope = inputs.scope,
       settings = fragment,
@@ -93,7 +93,7 @@ local function run_scan(fragment, fn, extras)
     end
   end
 
-  local calls = { index = 0, decode = 0, plan = 0, linked = 0 }
+  local calls = { index = 0, decode = 0, plan = 0, linked = 0, source = 0 }
   local real = {
     stat = real_stat,
     await = async.await,
@@ -147,6 +147,7 @@ local function run_scan(fragment, fn, extras)
     }
   end
   sp_mod.collect_desired = function()
+    calls.source = calls.source + 1
     return {
       abs_paths = { ROOT .. "/core/java" },
       rel_paths = { "core/java" },
@@ -173,7 +174,7 @@ local function run_scan(fragment, fn, extras)
 end
 
 t.describe("session: _scan_root fragment fast path", function()
-  t.it("a v2 fragment hit skips index decode, jar plan and linked roots", function()
+  t.it("a current fragment hit skips index decode, jar plan and linked roots", function()
     run_scan({ java = { project = { sourcePaths = { "core/java" } } } }, function(sess, calls)
       t.raw_eq(sess.phase, "ready")
       t.raw_eq(sess.meta.source, "fragment-cache")
@@ -185,6 +186,15 @@ t.describe("session: _scan_root fragment fast path", function()
       t.same_list(sess.source_paths.abs_paths, { ROOT .. "/core/java" })
       t.raw_eq(sess.settings_fragment.java.project.sourcePaths[1], "core/java")
     end)
+  end)
+
+  t.it("a v4 fallback fragment is not replayed as a current hit", function()
+    run_scan({ java = { project = { sourcePaths = { "core/java" } } } }, function(sess, calls)
+      t.raw_eq(sess.phase, "ready")
+      t.raw_eq(sess.meta.source, "cache", "the old fragment misses the fast path")
+      t.truthy(calls.plan > 0, "the jar plan is recomputed")
+      t.truthy(calls.source > 0, "source roots are re-derived")
+    end, { version = 4 })
   end)
 
   t.it("a fragment miss still runs the original derivation", function()

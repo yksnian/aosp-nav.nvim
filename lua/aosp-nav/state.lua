@@ -36,7 +36,9 @@ M.Store = Store
 ---pre-v3 records even if a caller reuses an old key by hand.
 ---v4 invalidates v3 fragments: their scope key was the old effective folder,
 ---which collides with the new module_root in subtree/aggregate layouts.
-local SETTINGS_FRAGMENT_VERSION = 4
+---v5 invalidates v4 fallback fragments: their sourcePaths lacked the stable
+---compact-index roots and could replay stale paths after out was removed.
+local SETTINGS_FRAGMENT_VERSION = 5
 M.SETTINGS_FRAGMENT_VERSION = SETTINGS_FRAGMENT_VERSION
 
 function Store.new(base_dir)

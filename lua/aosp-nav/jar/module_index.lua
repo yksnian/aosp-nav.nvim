@@ -800,6 +800,9 @@ end
 ---it from a small tab-separated file instead of decoding the ~59 MB JSON on
 ---the main thread. Any miss / stamp change / corrupt file falls back to the
 ---real decode transparently.
+---`opts.allow_stale_compact` permits a stale compact hit for sourcePaths
+---stability only when both current stamps are absent. Such an index is never
+---inserted into the process cache, so strict jar-plan callers cannot reuse it.
 ---Returns the index or nil (missing file / invalid JSON).
 function M.load_index(aosp_root, log, read_file, decode, stat, opts)
   opts = opts or {}
@@ -819,18 +822,38 @@ function M.load_index(aosp_root, log, read_file, decode, stat, opts)
   local t0 = os.clock()
   local ic = require("aosp-nav.jar.index_cache")
   local index = nil
+  local stale_compact_hit = false
   if type(opts.compact_read) == "function" then
     local ok, text = pcall(opts.compact_read)
     if ok and type(text) == "string" then
       index = ic.decode(text, stamps)
+      if
+        index == nil
+        and opts.allow_stale_compact == true
+        and stamps.deps_m == nil
+        and stamps.ninja_m == nil
+      then
+        index = ic.decode(text, stamps, opts)
+        stale_compact_hit = index ~= nil
+      end
       if index and log then
-        log(
-          string.format(
-            "[aosp-nav] module index: compact cache hit (%d modules, %.0f ms)",
-            index.module_count,
-            (os.clock() - t0) * 1000
+        if stale_compact_hit then
+          log(
+            string.format(
+              "[aosp-nav] module index: stale compact cache hit for source-path stability (%d modules, %.0f ms)",
+              index.module_count,
+              (os.clock() - t0) * 1000
+            )
           )
-        )
+        else
+          log(
+            string.format(
+              "[aosp-nav] module index: compact cache hit (%d modules, %.0f ms)",
+              index.module_count,
+              (os.clock() - t0) * 1000
+            )
+          )
+        end
       end
     end
   end
@@ -868,6 +891,9 @@ function M.load_index(aosp_root, log, read_file, decode, stat, opts)
         pcall(opts.compact_write, payload)
       end
     end
+  end
+  if stale_compact_hit then
+    return index
   end
   cache_insert(
     aosp_root,

@@ -1192,6 +1192,20 @@ t.describe("session: v3 pushed-set identity", function()
     end)
   end)
 
+  t.it("an unchanged fallback source set has no stale roots or removals", function()
+    with_session_deps(SCOPE, function(_store, clients)
+      local client = make_client(9199, SCOPE)
+      clients[1] = client
+      apply(SCOPE, abs_roots(SCOPE, "src", 65), client)
+      local sess = session._state().sessions[SCOPE]
+      sess.phase = "fallback"
+      sess.jar_origin = "fallback"
+      session._apply_to_client(ROOT, sess, client)
+      t.raw_eq(sess.sp_push.stale, 0, "stable sourcePaths produce no extras")
+      t.raw_eq(channel._remove_calls, 0, "no java.project.removeFromSourcePath request is needed")
+    end)
+  end)
+
   t.it("a small real shrink within one module_root still removes exactly the extras", function()
     with_session_deps(SCOPE, function(_store, clients)
       local client = make_client(9201, SCOPE)
