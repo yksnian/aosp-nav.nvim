@@ -346,3 +346,24 @@ t.describe("checkout.resolve_anchor backup claim", function()
     t.raw_eq(checkout.resolve_anchor(DOC, nil, cfg, removed), nil)
   end)
 end)
+
+t.describe("checkout._reset_memo", function()
+  t.it("clears android_root built_subtrees_memo so a later build is discovered", function()
+    reset()
+    local io_ = fake_io({})
+    local cfg = ISOLATED_CFG
+    t.raw_eq(checkout.resolve_anchor(DOC, nil, cfg, io_), nil, "no built subtree yet")
+    io_.add_built(AOSP)
+    t.raw_eq(
+      checkout.resolve_anchor(DOC, nil, cfg, io_),
+      nil,
+      "the cached empty built_subtrees result is still active"
+    )
+    checkout._reset_memo()
+    t.raw_eq(
+      checkout.resolve_anchor(DOC, nil, cfg, io_),
+      AOSP,
+      "_reset_memo clears built_subtrees_memo and re-enumerates"
+    )
+  end)
+end)

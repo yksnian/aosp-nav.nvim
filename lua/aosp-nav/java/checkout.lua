@@ -33,7 +33,9 @@ local anchor_memo = {}
 -- coarse roots already warned about (one warning per ambiguous root)
 local warned = {}
 
----Forget all memoized anchors and warnings (test hook).
+---Forget all memoized anchors and warnings, and clear android_root's
+---root / fallback / built / built_subtrees memos along with them so an
+---explicit reset or rescan re-enumerates built subtrees unconditionally.
 function M._reset_memo()
   for k in pairs(anchor_memo) do
     anchor_memo[k] = nil
@@ -41,6 +43,7 @@ function M._reset_memo()
   for k in pairs(warned) do
     warned[k] = nil
   end
+  ar._reset_memo()
 end
 
 ---Test/diagnostic hook: the memo keyed by coarse root.

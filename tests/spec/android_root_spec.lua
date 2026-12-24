@@ -7,11 +7,17 @@ local ar = require("aosp-nav.android_root")
 ---A real filesystem always has parent dirs: any <root>/out/... entry implies
 ---<root>/out exists (is_built requires it as a cheap pre-check).
 local function with_out(dirs)
+  -- Insert only AFTER iterating: mutating a table during pairs() has
+  -- undefined traversal order and can skip fixture entries.
+  local extra = {}
   for p in pairs(dirs) do
     local base = p:match("^(.*)/out/")
     if base then
-      dirs[base .. "/out"] = true
+      extra[base .. "/out"] = true
     end
+  end
+  for p in pairs(extra) do
+    dirs[p] = true
   end
   return dirs
 end
@@ -687,4 +693,42 @@ t.describe("built_subtrees", function()
     t.truthy(calls > before_reset, "_reset_memo invalidates the cache")
     t.raw_eq(counting_io.stat, saved_stat)
   end)
+
+  t.it(
+    "checkout._reset_memo clears built_subtrees_memo and discovers new built subtrees",
+    function()
+      local checkout = require("aosp-nav.java.checkout")
+      checkout._reset_memo()
+      local root = "/t/bt-reset"
+      local built = path.join(root, "google/aosp")
+      local entries = {
+        [root] = { "google" },
+        [path.join(root, "google")] = { "aosp" },
+        [built] = { "out" },
+      }
+      local dirs = {
+        [path.join(root, "google")] = true,
+        [built] = true,
+        [path.join(built, "out")] = true,
+      }
+      local files = {}
+      local io_ = fake_io(entries, dirs, {}, files)
+      io_.stat = function(p)
+        if p == root then
+          return { mtime_ms = 1000 }
+        end
+        return nil
+      end
+      t.raw_eq(#ar.built_subtrees(root, io_, 3), 0, "nothing built yet")
+      dirs[path.join(built, "out/soong/.intermediates")] = true
+      files[path.join(built, ar.INDEX_PROBE)] = true
+      t.raw_eq(#ar.built_subtrees(root, io_, 3), 0, "unchanged stamp keeps the cached empty result")
+      checkout._reset_memo()
+      t.raw_eq(
+        #ar.built_subtrees(root, io_, 3),
+        1,
+        "reset clears the cache and finds the new build"
+      )
+    end
+  )
 end)

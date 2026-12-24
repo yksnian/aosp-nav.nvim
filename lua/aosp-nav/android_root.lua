@@ -211,7 +211,11 @@ function M.built_subtrees(root, io_, max_depth)
   end
   max_depth = max_depth or 3
   local norm_root = pathutil.normalize(root)
-  local io_ref = io_.stat or io_.list_dir
+  -- Hold both function identities strongly in the cache entry: two different
+  -- injected IO tables must never share an entry even if one function happens
+  -- to be reused, while fs.io() always exposes M.stat / M.list_dir.
+  local stat_ref = io_.stat
+  local list_ref = io_.list_dir
   local mtime = nil
   if io_.stat then
     local st = io_.stat(norm_root)
@@ -222,7 +226,12 @@ function M.built_subtrees(root, io_, max_depth)
   local stamp = tostring(_built_version) .. "|" .. (mtime ~= nil and tostring(mtime) or "?")
   local key = norm_root .. "\0" .. tostring(max_depth)
   local cached = built_subtrees_memo[key]
-  if cached ~= nil and cached.stamp == stamp and cached.io_ref == io_ref then
+  if
+    cached ~= nil
+    and cached.stamp == stamp
+    and cached.stat_ref == stat_ref
+    and cached.list_ref == list_ref
+  then
     local copy = {}
     for i, v in ipairs(cached.found) do
       copy[i] = v
@@ -266,7 +275,12 @@ function M.built_subtrees(root, io_, max_depth)
     end
   end
   walk(norm_root, 0)
-  built_subtrees_memo[key] = { stamp = stamp, found = found, io_ref = io_ref }
+  built_subtrees_memo[key] = {
+    stamp = stamp,
+    found = found,
+    stat_ref = stat_ref,
+    list_ref = list_ref,
+  }
   return found
 end
 

@@ -120,6 +120,9 @@ end
 local function build_tree()
   os.execute("rm -rf " .. AOSP)
   mkdirs(AOSP)
+  -- buildable-tree primary signature (so root detection still works when out/ is removed)
+  mkdirs(AOSP .. "/build/soong")
+  touch(AOSP .. "/build/envsetup.sh")
   -- soong markers
   mkdirs(AOSP .. "/out/soong/.intermediates")
   touch(AOSP .. "/out/soong/build.ninja")
