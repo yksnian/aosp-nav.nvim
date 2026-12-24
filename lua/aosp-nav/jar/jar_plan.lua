@@ -596,6 +596,18 @@ function M.compute_injected_jars(root, selected_module_dirs, full_jars, log, opt
     return plan
   end
 
+  -- In backup fallback the checkout has no target jars of its own, so a
+  -- closure over its build index would only discard the backup providers for
+  -- android.* classes. Inject the whole backup list directly, without ever
+  -- touching the index or the closure cache; `expected` marks this as the
+  -- designed degraded state rather than a closure failure.
+  if opts.force_full_list then
+    local plan =
+      fallback(full_jars, "backup jars: whole backup list (closure disabled in fallback)", log)
+    plan.expected = true
+    return plan
+  end
+
   -- dedup + trim seeds
   local seen = {}
   local seeds = {}

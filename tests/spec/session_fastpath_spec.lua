@@ -70,7 +70,7 @@ local function run_scan(fragment, fn, extras)
   local inputs = session._settings_inputs(ROOT)
   if fragment ~= nil then
     fragment_record = {
-      version = extras and extras.version or 5,
+      version = extras and extras.version or 6,
       key = inputs.base,
       scope = inputs.scope,
       settings = fragment,
@@ -195,6 +195,15 @@ t.describe("session: _scan_root fragment fast path", function()
       t.truthy(calls.plan > 0, "the jar plan is recomputed")
       t.truthy(calls.source > 0, "source roots are re-derived")
     end, { version = 4 })
+  end)
+
+  t.it("a v5 fallback fragment is not replayed as a current hit", function()
+    run_scan({ java = { project = { sourcePaths = { "core/java" } } } }, function(sess, calls)
+      t.raw_eq(sess.phase, "ready")
+      t.raw_eq(sess.meta.source, "cache", "the old 159-jar fallback fragment misses the fast path")
+      t.truthy(calls.plan > 0, "the jar plan is recomputed")
+      t.truthy(calls.source > 0, "source roots are re-derived")
+    end, { version = 5 })
   end)
 
   t.it("a fragment miss still runs the original derivation", function()

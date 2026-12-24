@@ -1248,7 +1248,10 @@ end
 -- build_settings() changes shape so old fragments are never replayed.
 -- v5 invalidates v4 fallback fragments whose sourcePaths were not stabilized
 -- across own-out and backup-index states.
-local SETTINGS_CACHE_VERSION = 5
+-- v6 invalidates v5 fallback fragments: fallback now injects the whole backup
+-- jar list instead of replaying a closure over the checkout's own index, so
+-- old v5 fragments (including the truncated 159-jar fallback) must not replay.
+local SETTINGS_CACHE_VERSION = 6
 
 local function sorted_copy(list)
   local out = {}
@@ -1598,6 +1601,7 @@ function M.cached_java_settings(checkout, module_root)
         folder = folder,
         import_exclusions = cfg._guard_exclusions or {},
         load_index = load_index,
+        force_full_list = I.jar_origin == "fallback",
       }
     )
     if ok then
@@ -2035,6 +2039,9 @@ function M._scan_root(checkout, module_root)
       import_exclusions = cfg._guard_exclusions or {},
       load_index = load_index,
       source_only = source_only,
+      -- On a cache hit sess.phase is still "scanning" here and only becomes
+      -- "fallback" at the end of _scan_root, so check jar_origin too.
+      force_full_list = (sess.phase == "fallback" or sess.jar_origin == "fallback"),
       jar_root = fallback_jar_root(cfg),
     })
     jars = plan.jars

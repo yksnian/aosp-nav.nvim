@@ -38,7 +38,10 @@ M.Store = Store
 ---which collides with the new module_root in subtree/aggregate layouts.
 ---v5 invalidates v4 fallback fragments: their sourcePaths lacked the stable
 ---compact-index roots and could replay stale paths after out was removed.
-local SETTINGS_FRAGMENT_VERSION = 5
+---v6 invalidates v5 fallback fragments: fallback now injects the whole backup
+---jar list (closure disabled), so old v5 fragments with truncated jar lists
+---must not be replayed.
+local SETTINGS_FRAGMENT_VERSION = 6
 M.SETTINGS_FRAGMENT_VERSION = SETTINGS_FRAGMENT_VERSION
 
 function Store.new(base_dir)

@@ -847,13 +847,13 @@ t.describe("E2E: setup + java session", function()
       AOSP .. "/frameworks/base/core/java/com/android/internal/util/ArrayUtils.java",
       "java"
     )
-    -- Derive (or reuse) the v5 fragment and confirm it carries the live
+    -- Derive (or reuse) the v6 fragment and confirm it carries the live
     -- inputs needed to restore a session without re-deriving them.
     session._state().sessions[AOSP] = nil
     t.truthy(aosp_nav.jdtls_settings(AOSP))
     local I = session._settings_inputs(AOSP)
     local record = aosp_nav._store():read_settings(AOSP, I.scope)
-    t.raw_eq(record.version, 5, "the fragment was upgraded to v5")
+    t.raw_eq(record.version, 6, "the fragment was upgraded to v6")
     t.truthy(#record.jars > 0 and #record.sp > 0, "jars and source roots are persisted")
 
     local counts = { index = 0, decode = 0, plan = 0, linked = 0 }
@@ -5347,6 +5347,134 @@ t.describe("E2E: cross-project backup jar fallback", function()
     t.falsy(table.concat(joined, "\n"):find("source-only (no build outputs)", 1, true))
     restore()
   end)
+
+  t.it(
+    "injects the whole backup list when own out has a valid build index but 0 target jars",
+    function()
+      reset_env()
+      -- Own out has a valid build index and a host-only jar, but zero target
+      -- jars: a closure over this index used to discard the backup list and
+      -- inject only the checkout's (nonexistent) index jars.
+      write_file(
+        S_ROOT .. "/out/soong/module_bp_java_deps.json",
+        json.encode({
+          framework = {
+            path = { "frameworks/base/core/java" },
+            jars = {
+              "out/soong/.intermediates/frameworks/base/framework/android_common/javac/framework.jar",
+            },
+          },
+          ["core-oj"] = {
+            path = { "libcore" },
+            jars = {
+              "out/soong/.intermediates/libcore/core-oj/android_common/javac/core-oj.jar",
+            },
+          },
+        })
+      )
+      local expected = write_backup("digest-1", 3)
+      aosp_nav._store():remove_cache(S_ROOT)
+      local jp = require("aosp-nav.jar.jar_plan")
+      local real_compute = jp.compute_injected_jars
+      local seen_opts = nil
+      jp.compute_injected_jars = function(a, b, c, d, opts)
+        seen_opts = opts
+        return real_compute(a, b, c, d, opts)
+      end
+      session.run_for(S_ROOT)
+      jp.compute_injected_jars = real_compute
+      local sess = session._state().sessions[S_ROOT]
+      t.raw_eq(sess.phase, "fallback")
+      t.raw_eq(sess.jar_origin, "fallback")
+      t.raw_eq(seen_opts and seen_opts.force_full_list, true, "fallback forces the full list")
+      t.raw_eq(sess.plan.mode, "fallback")
+      t.truthy(sess.plan.expected, "the full backup list is an expected state")
+      t.truthy(
+        sess.plan.reason
+          and sess.plan.reason:find("whole backup list (closure disabled in fallback)", 1, true)
+      )
+      t.expect(sess.jars).to_have_same_set(expected)
+      local has_framework = false
+      for _, j in ipairs(sess.jars) do
+        if (j:match("([^/]+)$") or j) == "framework.jar" then
+          has_framework = true
+        end
+      end
+      t.truthy(has_framework, "the backup framework.jar provider is injected")
+      t.raw_eq(#sess.settings_fragment.project.referencedLibraries, #expected)
+      t.truthy(sess.meta and sess.meta.source == "scan")
+      -- diagnostics reports the injected count and source, not just the manifest
+      local rows = diag.collect({
+        cfg = function()
+          return aosp_nav._get_cfg()
+        end,
+        workspace_folders = function()
+          return { S_ROOT }
+        end,
+        root_for = function()
+          return S_ROOT
+        end,
+        effective_folder = function()
+          return S_ROOT
+        end,
+      })
+      local jar_row = nil
+      for _, r in ipairs(rows) do
+        if r.label == "jar source" then
+          jar_row = r
+        end
+      end
+      t.truthy(jar_row, "jar source row exists")
+      t.raw_eq(jar_row.ok, true, "a complete backup list is not a warning")
+      t.raw_eq(jar_row.detail, string.format("%d jar(s) [backup]", #expected))
+      t.truthy(jar_row.full:find("whole backup list (closure disabled in fallback)", 1, true))
+      t.truthy(jar_row.full:find("from scanned backup jar list", 1, true))
+      t.truthy(jar_row.full:find("collected 2026-01-01T00:00:00Z (3 jar(s) in manifest)", 1, true))
+      t.truthy(jar_row.full:find("from /tmp/aosp-nav-e2e-other-checkout", 1, true))
+      restore()
+    end
+  )
+
+  t.it(
+    "a v5 fallback fragment is not replayed and cold derivation injects the whole backup list",
+    function()
+      reset_env()
+      write_file(
+        S_ROOT .. "/out/soong/module_bp_java_deps.json",
+        json.encode({
+          framework = {
+            path = { "frameworks/base/core/java" },
+            jars = {
+              "out/soong/.intermediates/frameworks/base/framework/android_common/javac/framework.jar",
+            },
+          },
+        })
+      )
+      local expected = write_backup("digest-1", 3)
+      local store = aosp_nav._store()
+      store:remove_scope_settings(S_ROOT)
+      session.run_for(S_ROOT)
+      local I = session._settings_inputs(S_ROOT)
+      local rec = store:read_settings(S_ROOT, I.scope)
+      t.raw_eq(rec.version, 6, "the fallback wrote a v6 fragment")
+      -- Simulate a stale v5 fragment with a truncated jar list on disk.
+      require("aosp-nav.state")._write_json_file(store:settings_file(S_ROOT, I.scope), {
+        version = 5,
+        key = rec.key,
+        scope = rec.scope,
+        settings = { java = { project = { sourcePaths = { "core/java" } } } },
+        jars = { expected[1] },
+        sp = { S_ROOT .. "/core/java" },
+      })
+      session._state().sessions[S_ROOT] = nil
+      local fragment = session.cached_java_settings(S_ROOT, S_ROOT)
+      t.expect(fragment.project.referencedLibraries)
+        .to_have_same_set(expected, "the v5 fragment did not replay; cold derivation injected the whole backup list")
+      local upgraded = store:read_settings(S_ROOT, I.scope)
+      t.raw_eq(upgraded.version, 6, "a v6 fragment replaced the stale v5 record")
+      restore()
+    end
+  )
 
   t.it("a settled fallback session survives repeated triggers without clearing state", function()
     reset_env()

@@ -146,6 +146,35 @@ t.describe("compute_injected_jars", function()
     t.truthy(r.stubs_kept)
   end)
 
+  t.it("force_full_list injects the whole backup list without loading the index", function()
+    local root, fs = make_root(
+      { app = { path = { "frameworks/base/core/java" }, jars = { "out/j/a.jar" } } },
+      { "out/j/a.jar" }
+    )
+    local framework =
+      "/backup/soong/.intermediates/frameworks/base/framework/android_common/javac/framework.jar"
+    local stubs =
+      "/backup/soong/.intermediates/frameworks/base/api/android_stubs_current/android_common/turbine-combined/android_stubs_current.jar"
+    local full = { stubs, framework, "/backup/other.jar" }
+    local expected = select(1, jar_plan.drop_conflict_stubs(full))
+    local load_calls = 0
+    local r = jar_plan.compute_injected_jars(root, { "frameworks/base/core/java" }, full, NOOP, {
+      io = fs:io(),
+      force_full_list = true,
+      load_index = function()
+        load_calls = load_calls + 1
+        return {}
+      end,
+    })
+    t.raw_eq(load_calls, 0, "the build index is never loaded")
+    t.raw_eq(r.mode, "fallback")
+    t.truthy(r.expected, "the whole backup list is the expected fallback state")
+    t.same_list(r.jars, expected, "conflict stubs are still dropped by fallback()")
+    t.truthy(
+      r.reason and r.reason:find("whole backup list (closure disabled in fallback)", 1, true)
+    )
+  end)
+
   t.it("drops the conflicting API stubs once a superset provider remains", function()
     local root, fs = make_root(nil, {})
     local stubs =

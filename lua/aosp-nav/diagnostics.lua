@@ -411,7 +411,14 @@ function M.collect(D)
       )
     elseif sess.phase == "fallback" then
       local info = cfg.jar_fallback_dir and fallback_jars.source_info(cfg.jar_fallback_dir) or nil
-      local full = string.format("%d jar(s) injected [backup]", #sess.jars)
+      local meta = sess.meta or {}
+      local full = string.format(
+        "%d jar(s) injected [backup]; plan %s (%s); %s",
+        #sess.jars,
+        tostring(p.mode or "fallback"),
+        tostring(p.reason or "unspecified"),
+        meta.source == "cache" and "from cached backup jar list" or "from scanned backup jar list"
+      )
       if info then
         full = full
           .. string.format(
@@ -421,7 +428,24 @@ function M.collect(D)
             info.source_root and ("; from " .. tostring(info.source_root)) or ""
           )
       end
-      row(true, "jar source", string.format("%d jar(s) [backup]", #sess.jars), nil, "Java", full)
+      local has_provider = false
+      for _, j in ipairs(sess.jars or {}) do
+        local b = (j:match("([^/\\]+)$") or j)
+        if b == "framework.jar" or b == "core-all.jar" then
+          has_provider = true
+          break
+        end
+      end
+      local ok = true
+      if p.stubs_kept or not has_provider then
+        ok = false
+        full = full
+          .. "; no framework.jar/core-all.jar provider — go-to-definition for android.* will fail"
+        if p.stubs_kept then
+          full = full .. "; conflict stubs kept"
+        end
+      end
+      row(ok, "jar source", string.format("%d jar(s) [backup]", #sess.jars), nil, "Java", full)
     elseif p.mode == "closure" then
       -- Module selection is reported once, in sourceRootModules below (with
       -- its concrete paths). The reconciliation is diagnostic detail, so
