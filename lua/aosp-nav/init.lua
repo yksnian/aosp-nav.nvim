@@ -813,6 +813,81 @@ function M.setup(opts)
       return C.store:clear_built_subtrees()
     end,
   })
+  -- First-run fast path: one `find` locates candidate out/ dirs instead of
+  -- thousands of Lua list_dir calls. Candidates are still verified by
+  -- android_root.is_built() using the injected IO; failure falls back to walk.
+  if type(vim.system) == "function" then
+    ar.set_built_probe(function(root, max_depth)
+      local ok, result = pcall(function()
+        -- walk(root,0) with max_depth=N checks candidate children at relative
+        -- levels 1..N+1, so their out/ dirs are at levels 2..N+2: -maxdepth
+        -- N+2 covers every candidate. Prune huge source/output trees that
+        -- never host an independent built checkout; every candidate is still
+        -- validated by is_built() on the Lua side.
+        local depth = (max_depth or 3) + 2
+        return vim
+          .system({
+            "find",
+            pathutil.normalize(root),
+            "-maxdepth",
+            tostring(depth),
+            "(",
+            "-type",
+            "d",
+            "(",
+            "-name",
+            "external",
+            "-o",
+            "-name",
+            "prebuilts",
+            "-o",
+            "-name",
+            ".git",
+            "-o",
+            "-name",
+            ".repo",
+            "-o",
+            "-name",
+            "node_modules",
+            "-o",
+            "-name",
+            "out_*",
+            "-o",
+            "-name",
+            "out-*",
+            ")",
+            "-prune",
+            ")",
+            "-o",
+            "(",
+            "-type",
+            "d",
+            "-name",
+            "out",
+            "-prune",
+            "-print",
+            ")",
+          }, { text = true })
+          :wait(10000)
+      end)
+      if
+        not ok
+        or type(result) ~= "table"
+        or result.code ~= 0
+        or type(result.stdout) ~= "string"
+      then
+        return nil
+      end
+      local candidates = {}
+      for line in result.stdout:gmatch("[^\r\n]+") do
+        local parent = pathutil.parent(line)
+        if parent ~= nil and parent ~= "" then
+          candidates[#candidates + 1] = parent
+        end
+      end
+      return candidates
+    end)
+  end
   log.init(log_file(), C.opts.log_level)
   if migrated > 0 then
     log.info("[aosp-nav] migrated " .. migrated .. " cache entries to stdpath('cache')")

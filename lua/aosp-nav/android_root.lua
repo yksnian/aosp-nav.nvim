@@ -73,6 +73,14 @@ local built_subtrees_memo = {}
 --   enabled_for(io_) -> bool }
 local disk_cache = nil
 local DISK_CACHE_TTL = 300 -- seconds
+-- Optional fast candidate probe (e.g. a single `find` for out/ dirs):
+-- probe(root, max_depth) -> string[]|nil (nil = unavailable, fall back to walk)
+local built_probe = nil
+
+---Inject a fast built-subtree candidate probe (nil disables it).
+function M.set_built_probe(probe)
+  built_probe = probe
+end
 
 ---Inject a cross-process disk cache for built_subtrees() (nil disables it).
 function M.set_disk_cache(cache)
@@ -324,32 +332,68 @@ function M.built_subtrees(root, io_, max_depth)
     return false
   end
   local seen = {}
-  local function walk(dir, depth)
-    if depth > max_depth then
-      return
-    end
-    local names = io_.list_dir(dir)
-    if names == nil then
-      return
-    end
-    table.sort(names)
-    for _, name in ipairs(names) do
-      if not skip_entry(name) then
-        local p = pathutil.join(dir, name)
-        if not is_symlink(p) and is_dir(p) then
-          if is_dir(pathutil.join(p, "out")) and is_built(p, is_dir, is_file) then
-            if not seen[p] then
-              seen[p] = true
-              found[#found + 1] = p
+  local probed = false
+  if built_probe ~= nil then
+    local ok, candidates = pcall(built_probe, norm_root, max_depth)
+    if ok and type(candidates) == "table" then
+      probed = true
+      table.sort(candidates)
+      for _, raw in ipairs(candidates) do
+        local p = pathutil.normalize(raw)
+        local rel = pathutil.relative(norm_root, p)
+        local allowed = rel ~= nil and rel ~= ""
+        local level = 0
+        if allowed then
+          for seg in rel:gmatch("[^/]+") do
+            level = level + 1
+            if skip_entry(seg) then
+              allowed = false
+              break
             end
-          else
-            walk(p, depth + 1)
+          end
+          -- walk(root,0) with max_depth=N checks candidate children at
+          -- relative levels 1..N+1; enforce the same bound on probe output.
+          if level > max_depth + 1 then
+            allowed = false
+          end
+        end
+        if allowed and not seen[p] and not is_symlink(p) then
+          seen[p] = true
+          if is_dir(pathutil.join(p, "out")) and is_built(p, is_dir, is_file) then
+            found[#found + 1] = p
           end
         end
       end
     end
   end
-  walk(norm_root, 0)
+  if not probed then
+    local function walk(dir, depth)
+      if depth > max_depth then
+        return
+      end
+      local names = io_.list_dir(dir)
+      if names == nil then
+        return
+      end
+      table.sort(names)
+      for _, name in ipairs(names) do
+        if not skip_entry(name) then
+          local p = pathutil.join(dir, name)
+          if not is_symlink(p) and is_dir(p) then
+            if is_dir(pathutil.join(p, "out")) and is_built(p, is_dir, is_file) then
+              if not seen[p] then
+                seen[p] = true
+                found[#found + 1] = p
+              end
+            else
+              walk(p, depth + 1)
+            end
+          end
+        end
+      end
+    end
+    walk(norm_root, 0)
+  end
   built_subtrees_memo[key] = {
     stamp = stamp,
     found = found,

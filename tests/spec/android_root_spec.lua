@@ -839,3 +839,122 @@ t.describe("built_subtrees disk_cache and SUBTREE_SKIP", function()
     t.raw_eq(list_calls(), 3, "out_* renamed outputs skipped; outputs is still listed")
   end)
 end)
+
+t.describe("built_subtrees fast probe", function()
+  local function probe_fake_io(entries, dirs, files)
+    return {
+      list_dir = function(p)
+        return entries[p]
+      end,
+      is_dir = function(p)
+        return dirs[p] == true
+      end,
+      is_file = function(p)
+        return files[p] == true
+      end,
+      is_symlink = function()
+        return false
+      end,
+    }
+  end
+
+  local function probe_io(root)
+    local built = path.join(root, "google/aosp")
+    local entries = {
+      [root] = { "google", "out_bak" },
+      [path.join(root, "google")] = { "aosp" },
+      [built] = { "out" },
+      [path.join(root, "out_bak")] = { "soong" },
+    }
+    local dirs = {
+      [root] = true,
+      [path.join(root, "google")] = true,
+      [built] = true,
+      [path.join(built, "out")] = true,
+      [path.join(root, "out_bak")] = true,
+      [path.join(root, "out_bak/soong")] = true,
+    }
+    local files = { [path.join(built, ar.INDEX_PROBE)] = true }
+    local list_calls = 0
+    local io_ = probe_fake_io(entries, dirs, files)
+    local orig_list = io_.list_dir
+    io_.list_dir = function(p)
+      list_calls = list_calls + 1
+      return orig_list(p)
+    end
+    return io_, function()
+      return list_calls
+    end
+  end
+
+  t.it("uses probe candidates, validates with is_built and skips list_dir walk", function()
+    ar._reset_memo()
+    ar.set_disk_cache(nil)
+    local root = "/t/probe-hit"
+    local built = root .. "/google/aosp"
+    local io_, list_calls = probe_io(root)
+    ar.set_built_probe(function(r, depth)
+      t.raw_eq(r, root)
+      t.raw_eq(depth, 3)
+      -- includes a skipped out_bak candidate and a duplicate
+      return { built, root .. "/out_bak/soong", built }
+    end)
+    local got = ar.built_subtrees(root, io_, 3)
+    t.same_list(got, { built })
+    t.raw_eq(list_calls(), 0, "no Lua directory enumeration")
+    ar.set_built_probe(nil)
+  end)
+
+  t.it("falls back to Lua walk when probe returns nil or throws", function()
+    ar._reset_memo()
+    ar.set_disk_cache(nil)
+    local root = "/t/probe-fallback"
+    local built = root .. "/google/aosp"
+    local io_, list_calls = probe_io(root)
+    ar.set_built_probe(function()
+      return nil
+    end)
+    t.same_list(ar.built_subtrees(root, io_, 3), { built })
+    t.truthy(list_calls() > 0, "walk ran on nil probe")
+
+    ar._reset_memo()
+    local io2, calls2 = probe_io(root)
+    ar.set_built_probe(function()
+      error("probe crashed")
+    end)
+    t.same_list(ar.built_subtrees(root, io2, 3), { built })
+    t.truthy(calls2() > 0, "walk ran on throwing probe")
+    ar.set_built_probe(nil)
+  end)
+
+  t.it("depth semantics align with walk (level N+1 checked for max_depth N)", function()
+    ar._reset_memo()
+    ar.set_disk_cache(nil)
+    local root = "/t/probe-depth"
+    local deep = path.join(root, "a/b/c/d")
+    local entries = {
+      [root] = { "a" },
+      [path.join(root, "a")] = { "b" },
+      [path.join(root, "a/b")] = { "c" },
+      [path.join(root, "a/b/c")] = { "d" },
+      [deep] = { "out" },
+      [path.join(deep, "out")] = {},
+    }
+    local dirs = {
+      [path.join(root, "a")] = true,
+      [path.join(root, "a/b")] = true,
+      [path.join(root, "a/b/c")] = true,
+      [deep] = true,
+      [path.join(deep, "out")] = true,
+    }
+    local files = { [path.join(deep, ar.INDEX_PROBE)] = true }
+    ar.set_built_probe(function()
+      return { deep } -- level 4, valid for max_depth=3
+    end)
+    local io_ = probe_fake_io(entries, dirs, files)
+    t.same_list(ar.built_subtrees(root, io_, 2), {}, "level 4 is outside max_depth=2")
+    ar._reset_memo()
+    t.same_list(ar.built_subtrees(root, io_, 3), { deep }, "level 4 is inside max_depth=3")
+    ar.set_built_probe(nil)
+  end)
+end)

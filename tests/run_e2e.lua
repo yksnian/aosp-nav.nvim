@@ -5675,6 +5675,82 @@ t.describe("E2E: cross-project backup jar fallback", function()
     checkout._reset_memo()
     t.raw_eq(store:read_built_subtrees(root, 3), nil, "reset clears disk cache")
   end)
+
+  t.it("a find-based built probe locates real out/ dirs without Lua enumeration", function()
+    local fs = require("aosp-nav.infra.fs")
+    local ar = require("aosp-nav.android_root")
+    local root = "/tmp/aosp-nav-e2e-probe-tree"
+    local built = root .. "/google/aosp"
+    sh("rm -rf " .. root)
+    mkdirs(built .. "/out/soong")
+    touch(built .. "/out/soong/module_bp_java_deps.json")
+    mkdirs(root .. "/out_bak/soong")
+    touch(root .. "/out_bak/soong/module_bp_java_deps.json")
+    ar._reset_memo()
+    local saved_system = vim.system
+    vim.system = function(cmd, _opts)
+      local out = "/tmp/aosp-nav-e2e-find.out"
+      local find_line = string.format(
+        "%q %q -maxdepth %q -type d -name out -prune > %q",
+        cmd[1],
+        cmd[2],
+        cmd[4],
+        out
+      )
+      local ok = sh(find_line)
+      local f = io.open(out, "r")
+      local stdout = f and f:read("*a") or ""
+      if f then
+        f:close()
+      end
+      return {
+        wait = function()
+          return { code = ok and 0 or 1, stdout = stdout, stderr = "" }
+        end,
+      }
+    end
+    ar.set_built_probe(function(r, depth)
+      local ok, res = pcall(function()
+        return vim
+          .system({
+            "find",
+            r,
+            "-maxdepth",
+            tostring(depth),
+            "-type",
+            "d",
+            "-name",
+            "out",
+            "-prune",
+          }, { text = true })
+          :wait(10000)
+      end)
+      if not ok or res.code ~= 0 then
+        return nil
+      end
+      local cands = {}
+      for line in res.stdout:gmatch("[^\r\n]+") do
+        cands[#cands + 1] = pathutil.parent(line)
+      end
+      return cands
+    end)
+    local list_calls = 0
+    local base = fs.io()
+    local io_ = {}
+    for k, v in pairs(base) do
+      io_[k] = v
+    end
+    io_.list_dir = function(p)
+      list_calls = list_calls + 1
+      return base.list_dir(p)
+    end
+    local found = ar.built_subtrees(root, io_, 3)
+    vim.system = saved_system
+    ar.set_built_probe(nil)
+    t.same_list(found, { built }, "built subtree found via find candidates")
+    t.raw_eq(list_calls, 0, "no Lua directory enumeration")
+    sh("rm -rf " .. root)
+  end)
 end)
 
 local failures = t.print_summary()
