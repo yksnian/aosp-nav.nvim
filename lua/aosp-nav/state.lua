@@ -7,12 +7,14 @@
 --                            root map, crash counts, own clangd args) — keyed
 --                            by absolute root/data_dir, shared by all trees
 --   kotlin-workspace/        ktlsp storagePath (global; KLS sub-indexes it)
---   aosp-<djb2>/state.json   per-checkout state (picker, guard, own entries)
---   aosp-<djb2>/jars.json    per-checkout jar cache (session layer)
---   aosp-<djb2>/cpp/         managed clangd compilation database
+--   <slug>-<djb2>/state.json  per-checkout state (picker, guard, own entries)
+--   <slug>-<djb2>/jars.json   per-checkout jar cache (session layer)
+--   <slug>-<djb2>/cpp/        managed clangd compilation database
 --
--- Removing one checkout is one `rm -rf aosp-<djb2>`: every per-tree artifact
--- lives under that folder. Only global.json / kotlin-workspace are shared.
+-- <slug> is the checkout's last path segment sanitized to [A-Za-z0-9._-]
+-- (<= 40 chars), and <djb2> is hash.djb2(checkout); e.g. "tree-d57a1727".
+-- Removing one checkout is one `rm -rf <slug>-<djb2>`: every per-tree
+-- artifact lives under that folder. Only global.json / kotlin-workspace are shared.
 -- The downloaded ktlsp binary lives in DATA (stdpath("data")/aosp-nav/ktlsp)
 -- and is deliberately NOT here — see kotlin/channel.lua.
 --
@@ -65,10 +67,29 @@ function Store:ensure_dir()
   mkdir_p(self.base)
 end
 
+---Readable, filesystem-safe label for a checkout: its last path segment
+---sanitized to [A-Za-z0-9._-] (<= 40 chars), or "checkout" when empty.
+---Pure Lua (no vim) so the plain-Lua suite can call it directly.
+local function checkout_slug(root)
+  if type(root) ~= "string" then
+    return "checkout"
+  end
+  local trimmed = root:gsub("[\\/]+$", "")
+  local segment = trimmed:match("[^\\/]+$") or ""
+  local cleaned = segment:gsub("[^A-Za-z0-9._-]", "_")
+  cleaned = cleaned:gsub("^[%.%-]+", ""):gsub("[%.%-]+$", "")
+  cleaned = cleaned:sub(1, 40):gsub("[%.%-]+$", "")
+  if cleaned == "" then
+    return "checkout"
+  end
+  return cleaned
+end
+M.checkout_slug = checkout_slug
+
 ---The per-checkout folder. Every per-tree artifact lives under it so
----removing a checkout is a single `rm -rf aosp-<djb2>`.
+---removing a checkout is a single `rm -rf <slug>-<djb2>`.
 function Store:root_dir(root)
-  return pathutil.join(self.base, "aosp-" .. hash.djb2(root))
+  return pathutil.join(self.base, checkout_slug(root) .. "-" .. hash.djb2(root))
 end
 
 ---The per-root state file path.
@@ -578,13 +599,13 @@ function Store:clear(root)
   invalidate(self:settings_file(root))
 end
 
----List every per-checkout folder name (aosp-<djb2>) under the store base.
+---List every per-checkout folder name (<slug>-<djb2>) under the store base.
 ---`deps.list` is injectable for plain-Lua tests.
 function Store:checkout_dirs(deps)
   local list = (deps and deps.list) or default_list
   local out = {}
   for _, name in ipairs(list(self.base) or {}) do
-    if type(name) == "string" and name:match("^aosp%-[0-9a-f]+$") then
+    if type(name) == "string" and name:match("^[A-Za-z0-9._-]+%-[0-9a-f]+$") then
       out[#out + 1] = name
     end
   end

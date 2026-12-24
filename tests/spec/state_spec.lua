@@ -53,7 +53,9 @@ t.describe("state Store", function()
     local s = setup_store()
     t.truthy(s:state_file("/aosp") ~= s:state_file("/bosp"))
     t.truthy(s:state_file("/aosp") ~= s:cache_file("/aosp"))
-    t.truthy(s:cdb_dir("/aosp"):find("aosp%-", 1, false))
+    t.truthy(
+      s:cdb_dir("/aosp"):find("aosp%-" .. require("aosp-nav.infra.hash").djb2("/aosp"), 1, false)
+    )
     t.truthy(s:cdb_dir("/aosp"):match("/cpp$") ~= nil, "CDB sits under the per-checkout folder")
     os.execute("rm -rf '" .. tmp .. "'")
   end)
@@ -114,7 +116,8 @@ t.describe("state Store", function()
     local s = setup_store()
     local h = require("aosp-nav.infra.hash").djb2("/aosp")
     local root_dir = s:root_dir("/aosp")
-    t.truthy(root_dir:find("aosp%-" .. h, 1, false), "folder is aosp-<hash>")
+    t.raw_eq(root_dir:match("[^/]+$"), "aosp-" .. h, "folder is <slug>-<hash>")
+    t.truthy(root_dir:find("aosp%-" .. h, 1, false), "folder includes both slug and hash")
     t.raw_eq(s:state_file("/aosp"), root_dir .. "/state.json")
     t.raw_eq(s:cache_file("/aosp"), root_dir .. "/jars.json")
     t.raw_eq(s:cdb_dir("/aosp"), root_dir .. "/cpp")
@@ -124,17 +127,20 @@ t.describe("state Store", function()
   end)
 
   t.it(
-    "checkout dirs list only aosp-<hash>; clear_all removes them but keeps shared files",
+    "checkout dirs list only <slug>-<hash>; clear_all removes them but keeps shared files",
     function()
       local s = setup_store()
       local h1 = require("aosp-nav.infra.hash").djb2("/aosp")
-      local h2 = require("aosp-nav.infra.hash").djb2("/gone/aosp")
+      local h2 = require("aosp-nav.infra.hash").djb2("/gone/tree")
+      local d1 = "aosp-" .. h1
+      local d2 = "tree-" .. h2
       local entries = {
-        ["aosp-" .. h1] = "dir",
-        ["aosp-" .. h2] = "dir", -- a checkout deleted from disk
+        [d1] = "dir",
+        [d2] = "dir", -- a checkout deleted from disk
         ["kotlin-workspace"] = "dir",
         ["global.json"] = "file",
         ["aosp-not-a-hash"] = "dir",
+        [".migrated-cache-layout"] = "file",
       }
       local removed = {}
       local deps = {
@@ -150,27 +156,75 @@ t.describe("state Store", function()
         end,
       }
       local dirs = s:checkout_dirs(deps)
-      t.eq(#dirs, 2, "only aosp-<hash> folders")
+      t.eq(#dirs, 2, "only <slug>-<hash> folders")
       local got = {}
       for _, d in ipairs(dirs) do
         got[d] = true
       end
-      t.raw_eq(got["aosp-" .. h1], true)
-      t.raw_eq(got["aosp-" .. h2], true)
+      t.raw_eq(got[d1], true)
+      t.raw_eq(got[d2], true)
+      t.raw_eq(got["aosp-not-a-hash"], nil)
       t.raw_eq(got["kotlin-workspace"], nil)
+      t.raw_eq(got["global.json"], nil)
+      t.raw_eq(got[".migrated-cache-layout"], nil)
 
       local cleared = s:clear_all_checkouts(deps)
       t.eq(#cleared, 2)
       t.eq(#removed, 2)
-      t.truthy(removed[1]:find("aosp%-", 1, false))
       -- shared files are never handed to remove_dir
       for _, d in ipairs(removed) do
+        t.truthy(d == tmp .. "/" .. d1 or d == tmp .. "/" .. d2)
         t.falsy(d:find("kotlin%-workspace", 1, false))
         t.falsy(d:find("global%.json", 1, false))
       end
       os.execute("rm -rf '" .. tmp .. "'")
     end
   )
+end)
+
+t.describe("checkout_slug", function()
+  local slug = require("aosp-nav.state").checkout_slug
+
+  t.it("uses the last path segment and drops trailing separators", function()
+    t.raw_eq(slug("/aosp"), "aosp")
+    t.raw_eq(slug("/aosp/"), "aosp")
+    t.raw_eq(slug("/work/aosp///"), "aosp")
+    t.raw_eq(slug("C:\\work\\android17\\"), "android17")
+  end)
+
+  t.it("replaces unsafe characters and strips leading/trailing dots and dashes", function()
+    t.raw_eq(slug("/work/my checkout"), "my_checkout")
+    t.raw_eq(slug("/work/.."), "checkout")
+    t.raw_eq(slug("/work/---"), "checkout")
+    t.raw_eq(slug("/work/-.hidden.-"), "hidden")
+    local s = slug("/work/中文 checkout")
+    t.truthy(s:match("^[A-Za-z0-9._-]+$") ~= nil, "only safe ASCII characters")
+    t.raw_eq(s:sub(-8), "checkout")
+    t.falsy(s:find("中", 1, true), "no non-ASCII bytes")
+  end)
+
+  t.it("caps the slug at 40 characters", function()
+    t.raw_eq(slug("/work/" .. string.rep("a", 60)), string.rep("a", 40))
+    t.raw_eq(slug("/work/" .. string.rep("a", 39) .. "-bbbb"), string.rep("a", 39))
+  end)
+
+  t.it("falls back to checkout for empty path segments", function()
+    t.raw_eq(slug(""), "checkout")
+    t.raw_eq(slug("/"), "checkout")
+    t.raw_eq(slug("///"), "checkout")
+    t.raw_eq(slug(nil), "checkout")
+  end)
+
+  t.it("same slug from different absolute paths yields different folders", function()
+    local s = setup_store()
+    local hash = require("aosp-nav.infra.hash")
+    local one = "/one/aosp"
+    local two = "/two/aosp"
+    t.raw_eq(s:root_dir(one), tmp .. "/aosp-" .. hash.djb2(one))
+    t.raw_eq(s:root_dir(two), tmp .. "/aosp-" .. hash.djb2(two))
+    t.truthy(s:root_dir(one) ~= s:root_dir(two))
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
 end)
 
 t.describe("state Store migration", function()
