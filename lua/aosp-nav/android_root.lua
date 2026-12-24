@@ -66,8 +66,44 @@ local built_memo = setmetatable({}, {
     _built_version = _built_version + 1
   end,
 })
--- root\0depth -> { stamp, found, io_ref } for built_subtrees()
+-- root\0depth -> { stamp, found, stat_ref, list_ref } for built_subtrees()
 local built_subtrees_memo = {}
+-- Optional cross-process cache injected by init.lua, keeping this module pure:
+-- { load(root, depth) -> entry|nil, save(root, depth, entry), clear(),
+--   enabled_for(io_) -> bool }
+local disk_cache = nil
+local DISK_CACHE_TTL = 300 -- seconds
+
+---Inject a cross-process disk cache for built_subtrees() (nil disables it).
+function M.set_disk_cache(cache)
+  disk_cache = cache
+end
+
+---Cross-process stable stamp: coarse mtime + lightweight build markers +
+---in-process built_memo version. Returns nil when stat is unavailable.
+local function disk_stamp_of(root, io_, stat_ref)
+  if stat_ref == nil then
+    return nil
+  end
+  local probes = {
+    root,
+    pathutil.join(root, "out"),
+    pathutil.join(root, "out", "soong", "build.ninja"),
+    pathutil.join(root, M.INDEX_PROBE),
+    pathutil.join(root, "out", "build.ninja"),
+  }
+  local parts = { tostring(_built_version) }
+  local any = false
+  for _, p in ipairs(probes) do
+    local st = stat_ref(p)
+    local mtime = st and (st.mtime_ms or (st.mtime and st.mtime.sec * 1000)) or nil
+    parts[#parts + 1] = mtime ~= nil and tostring(mtime) or "?"
+    if mtime ~= nil then
+      any = true
+    end
+  end
+  return any and table.concat(parts, "|") or nil
+end
 
 ---Optional canonicalizer (set by the nvim layer to fs.realpath): the same
 ---tree reached through a symlink must yield the same root string, otherwise
@@ -103,6 +139,9 @@ function M._reset_memo()
     built_subtrees_memo[k] = nil
   end
   _built_version = 0
+  if disk_cache ~= nil and type(disk_cache.clear) == "function" then
+    pcall(disk_cache.clear)
+  end
 end
 
 function M._memo()
@@ -190,7 +229,15 @@ function M.is_built(p, is_dir, is_file)
 end
 
 -- Subtrees that never host a checkout and must not be descended into.
+-- Renamed build outputs (out_bak, out_bak2, out-old) are skipped too, while
+-- "outputs" / "output_data" are NOT (require '-' or '_' right after "out").
 local SUBTREE_SKIP = { [".repo"] = true, [".git"] = true, out = true, node_modules = true }
+local function skip_entry(name)
+  if SUBTREE_SKIP[name] then
+    return true
+  end
+  return name:sub(1, 4) == "out_" or name:sub(1, 4) == "out-"
+end
 
 ---Built checkouts somewhere below a coarse ancestor. A shared repo root can
 ---host several independent built trees that are SIBLINGS of a vendor source
@@ -239,6 +286,34 @@ function M.built_subtrees(root, io_, max_depth)
     return copy
   end
 
+  -- Cross-process disk cache (production fs.io() only, via enabled_for).
+  local disk_ok = disk_cache ~= nil
+    and type(disk_cache.load) == "function"
+    and (disk_cache.enabled_for == nil or disk_cache.enabled_for(io_))
+  local disk_stamp = disk_ok and disk_stamp_of(norm_root, io_, stat_ref) or nil
+  if disk_stamp ~= nil then
+    local entry = disk_cache.load(norm_root, max_depth)
+    if
+      type(entry) == "table"
+      and entry.stamp == disk_stamp
+      and type(entry.generated_at) == "number"
+      and (os.time() - entry.generated_at) <= DISK_CACHE_TTL
+      and type(entry.found) == "table"
+    then
+      built_subtrees_memo[key] = {
+        stamp = stamp,
+        found = entry.found,
+        stat_ref = stat_ref,
+        list_ref = list_ref,
+      }
+      local copy = {}
+      for i, v in ipairs(entry.found) do
+        copy[i] = v
+      end
+      return copy
+    end
+  end
+
   local is_dir = io_.is_dir or function()
     return false
   end
@@ -259,7 +334,7 @@ function M.built_subtrees(root, io_, max_depth)
     end
     table.sort(names)
     for _, name in ipairs(names) do
-      if not SUBTREE_SKIP[name] then
+      if not skip_entry(name) then
         local p = pathutil.join(dir, name)
         if not is_symlink(p) and is_dir(p) then
           if is_dir(pathutil.join(p, "out")) and is_built(p, is_dir, is_file) then
@@ -281,6 +356,13 @@ function M.built_subtrees(root, io_, max_depth)
     stat_ref = stat_ref,
     list_ref = list_ref,
   }
+  if disk_stamp ~= nil then
+    pcall(disk_cache.save, norm_root, max_depth, {
+      stamp = disk_stamp,
+      generated_at = os.time(),
+      found = found,
+    })
+  end
   return found
 end
 

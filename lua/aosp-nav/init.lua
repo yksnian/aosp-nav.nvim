@@ -797,6 +797,22 @@ function M.setup(opts)
     migrated = moved and #moved or 0
   end)
   C.store = state.Store.new(cache_dir())
+  -- Share built_subtrees enumeration across Neovim processes; enabled only for
+  -- real fs.io() so injected fake IO in specs stays pure and isolated.
+  ar.set_disk_cache({
+    enabled_for = function(io_)
+      return io_ ~= nil and io_.stat == fs.stat
+    end,
+    load = function(root, depth)
+      return C.store:read_built_subtrees(root, depth)
+    end,
+    save = function(root, depth, entry)
+      return C.store:write_built_subtrees(root, depth, entry)
+    end,
+    clear = function()
+      return C.store:clear_built_subtrees()
+    end,
+  })
   log.init(log_file(), C.opts.log_level)
   if migrated > 0 then
     log.info("[aosp-nav] migrated " .. migrated .. " cache entries to stdpath('cache')")

@@ -749,4 +749,19 @@ t.describe("state Store scope settings", function()
     t.raw_eq(s:read_java_roots("/other-aosp", target, 1000), nil)
     os.execute("rm -rf '" .. tmp .. "'")
   end)
+
+  t.it("built-subtrees disk cache round-trips, isolates checkouts and clears", function()
+    local s = setup_store()
+    local root = "/aosp"
+    local entry =
+      { stamp = "0|1000|?|?|?", generated_at = os.time(), found = { "/aosp/google/aosp" } }
+    t.raw_eq(s:read_built_subtrees(root, 3), nil)
+    t.raw_eq(s:write_built_subtrees(root, 3, entry), true)
+    t.eq(s:read_built_subtrees(root, 3), entry)
+    t.raw_eq(s:read_built_subtrees(root, 2), nil, "depth is part of the key")
+    t.raw_eq(s:read_built_subtrees("/other-aosp", 3), nil, "checkout isolation")
+    t.raw_eq(s:clear_built_subtrees(), 1)
+    t.raw_eq(s:read_built_subtrees(root, 3), nil)
+    os.execute("rm -rf '" .. tmp .. "'")
+  end)
 end)

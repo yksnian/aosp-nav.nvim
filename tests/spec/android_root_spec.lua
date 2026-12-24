@@ -732,3 +732,110 @@ t.describe("built_subtrees", function()
     end
   )
 end)
+
+t.describe("built_subtrees disk_cache and SUBTREE_SKIP", function()
+  local CHILDREN = { "google", "out_bak", "out_bak2", "outputs", "out-old" }
+
+  local function disk_io(root, mtime)
+    local entries = { [root] = CHILDREN }
+    local dirs = { [root] = true }
+    for _, name in ipairs(CHILDREN) do
+      local p = path.join(root, name)
+      entries[p] = {}
+      dirs[p] = true
+    end
+    local list_calls = 0
+    local io_ = {
+      list_dir = function(p)
+        list_calls = list_calls + 1
+        return entries[p]
+      end,
+      is_dir = function(p)
+        return dirs[p] == true
+      end,
+      is_file = function()
+        return false
+      end,
+      is_symlink = function()
+        return false
+      end,
+      stat = function(p)
+        if p == root then
+          return { mtime_ms = mtime }
+        end
+        return nil
+      end,
+    }
+    return io_, function()
+      return list_calls
+    end
+  end
+
+  t.it("hits injected disk cache on matching stamp and TTL", function()
+    ar._reset_memo()
+    local root = "/t/disk-cache"
+    local saved, loads, clears = nil, 0, 0
+    ar.set_disk_cache({
+      load = function()
+        loads = loads + 1
+        return saved
+      end,
+      save = function(_r, _d, entry)
+        saved = entry
+      end,
+      clear = function()
+        clears = clears + 1
+      end,
+    })
+    local io_, list_calls = disk_io(root, 1000)
+    local first = ar.built_subtrees(root, io_, 3)
+    t.raw_eq(#first, 0)
+    t.truthy(saved ~= nil and type(saved.stamp) == "string", "entry written")
+    t.truthy(list_calls() > 0, "first call enumerated")
+    ar._reset_memo()
+    t.raw_eq(clears, 1, "_reset_memo clears the disk cache")
+    saved.generated_at = os.time()
+    local second = ar.built_subtrees(root, io_, 3)
+    t.raw_eq(#second, 0)
+    t.raw_eq(loads, 2, "disk cache consulted on both calls (first misses, second hits)")
+    t.raw_eq(list_calls(), 3, "only root + google + outputs listed, no out_bak enumeration")
+    ar.set_disk_cache(nil)
+  end)
+
+  t.it("misses disk cache on stamp change or TTL expiry", function()
+    ar._reset_memo()
+    local root = "/t/disk-cache-ttl"
+    local saved, saves = nil, 0
+    ar.set_disk_cache({
+      load = function()
+        return saved
+      end,
+      save = function(_r, _d, entry)
+        saved = entry
+        saves = saves + 1
+      end,
+    })
+    local io_ = disk_io(root, 1000)
+    ar.built_subtrees(root, io_, 3)
+    t.raw_eq(saves, 1)
+    saved.generated_at = os.time() - 301
+    ar._reset_memo()
+    local io2 = disk_io(root, 1000)
+    ar.built_subtrees(root, io2, 3)
+    t.raw_eq(saves, 2, "TTL expiry triggers enumeration and a fresh save")
+    ar._reset_memo()
+    local io3 = disk_io(root, 2000)
+    ar.built_subtrees(root, io3, 3)
+    t.raw_eq(saves, 3, "stamp change triggers enumeration and a fresh save")
+    ar.set_disk_cache(nil)
+  end)
+
+  t.it("skips out_bak / out_bak2 / out-old but not outputs", function()
+    ar._reset_memo()
+    ar.set_disk_cache(nil)
+    local root = "/t/skip-renamed"
+    local io_, list_calls = disk_io(root, 1000)
+    ar.built_subtrees(root, io_, 3)
+    t.raw_eq(list_calls(), 3, "out_* renamed outputs skipped; outputs is still listed")
+  end)
+end)

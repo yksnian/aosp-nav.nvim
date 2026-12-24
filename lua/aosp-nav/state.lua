@@ -469,6 +469,47 @@ local function write_json_file(file, value)
   return write_raw_file(file, encoded)
 end
 
+---Cross-process cache for android_root.built_subtrees(root, io_, depth),
+---stored per checkout so :AospReset 's clear_all_checkouts() removes it too.
+function Store:built_subtrees_file(root, depth)
+  return pathutil.join(self:root_dir(root), "built-subtrees-" .. tostring(depth) .. ".json")
+end
+
+function Store:read_built_subtrees(root, depth)
+  local v = cached_read(self:built_subtrees_file(root, depth))
+  if
+    type(v) ~= "table"
+    or type(v.stamp) ~= "string"
+    or type(v.generated_at) ~= "number"
+    or type(v.found) ~= "table"
+  then
+    return nil
+  end
+  return v
+end
+
+function Store:write_built_subtrees(root, depth, entry)
+  self:ensure_dir()
+  return write_json_file(self:built_subtrees_file(root, depth), entry)
+end
+
+function Store:clear_built_subtrees()
+  local removed = 0
+  for _, name in ipairs(self:checkout_dirs()) do
+    local dir = pathutil.join(self.base, name)
+    for _, file in ipairs(default_list(dir) or {}) do
+      if file:match("^built%-subtrees%-%d+%.json$") then
+        local path = pathutil.join(dir, file)
+        if os.remove(path) then
+          invalidate(path)
+          removed = removed + 1
+        end
+      end
+    end
+  end
+  return removed
+end
+
 ---Atomically persist the java-root list for one target/stamp pair. Invalid
 ---or unwritable payloads are ignored: the caller just re-walks next time.
 function Store:write_java_roots(root, target, stamp, roots)

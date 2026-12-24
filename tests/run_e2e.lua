@@ -5659,6 +5659,22 @@ t.describe("E2E: cross-project backup jar fallback", function()
     aosp_nav._clear_pinned_folders()
     sh("rm -rf " .. real .. " " .. backup)
   end)
+
+  t.it("checkout._reset_memo clears the built_subtrees disk cache", function()
+    local ar = require("aosp-nav.android_root")
+    local checkout = require("aosp-nav.java.checkout")
+    local store = aosp_nav._store()
+    local root = "/tmp/aosp-nav-e2e-disk-cache-aosp"
+    ar._reset_memo()
+    store:write_built_subtrees(root, 3, {
+      stamp = "test-stamp",
+      generated_at = os.time(),
+      found = {},
+    })
+    t.truthy(store:read_built_subtrees(root, 3) ~= nil, "disk entry exists")
+    checkout._reset_memo()
+    t.raw_eq(store:read_built_subtrees(root, 3), nil, "reset clears disk cache")
+  end)
 end)
 
 local failures = t.print_summary()
