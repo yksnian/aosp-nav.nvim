@@ -235,54 +235,78 @@ t.describe("state Store migration", function()
     return d
   end
 
-  t.it("moves legacy files into aosp-<hash> folders; leaves ktlsp; runs once", function()
-    local state_mod = require("aosp-nav.state")
-    local old = tmpdir("-old")
-    local new = tmpdir("-new")
-    local h = require("aosp-nav.infra.hash").djb2("/aosp")
-    -- Plant legacy artifacts in the data dir.
-    local function put(name, content)
-      local f = io.open(old .. "/" .. name, "w")
-      f:write(content or "x")
-      f:close()
-    end
-    put("global.json", '{"guard_clean_pending":true}')
-    put("state-" .. h .. ".json", '{"picker":1}')
-    put("jars-" .. h .. ".json", '{"jars":[]}')
-    put("ktlsp", "binary") -- must be left alone
+  t.it(
+    "moves only shared legacy files; leaves per-checkout artifacts and ktlsp; runs once",
+    function()
+      local state_mod = require("aosp-nav.state")
+      local old = tmpdir("-old")
+      local new = tmpdir("-new")
+      local h = require("aosp-nav.infra.hash").djb2("/aosp")
+      -- Plant legacy artifacts in the data dir.
+      local function put(name, content)
+        local f = io.open(old .. "/" .. name, "w")
+        f:write(content or "x")
+        f:close()
+      end
+      put("global.json", '{"guard_clean_pending":true}')
+      put("state-" .. h .. ".json", '{"picker":1}')
+      put("jars-" .. h .. ".json", '{"jars":[]}')
+      put("ktlsp", "binary") -- must be left alone
+      os.execute("mkdir -p '" .. old .. "/cpp-" .. h .. "'")
 
-    local renamed = {}
-    local moved = state_mod.migrate_legacy(old, new, {
-      list = function(dir)
-        if dir ~= old then
-          return {}
-        end
-        return { "global.json", "state-" .. h .. ".json", "jars-" .. h .. ".json", "ktlsp" }
-      end,
-      rename = function(src, dst)
-        renamed[#renamed + 1] = { src = src, dst = dst }
-        return os.rename(src, dst)
-      end,
-      mkdir = function(dir)
-        os.execute("mkdir -p '" .. dir .. "'")
-      end,
-      marker = new .. "/.migrated-cache-layout",
-    })
-    t.eq(#moved, 3, "global.json + state + jars; ktlsp not counted")
-    t.raw_eq(io.open(old .. "/ktlsp", "r") ~= nil, true, "ktlsp stays in data")
-    t.raw_eq(io.open(new .. "/global.json", "r") ~= nil, true)
-    t.raw_eq(io.open(new .. "/aosp-" .. h .. "/state.json", "r") ~= nil, true)
-    t.raw_eq(io.open(new .. "/aosp-" .. h .. "/jars.json", "r") ~= nil, true)
-    -- Second call is a no-op: marker present.
-    local again = state_mod.migrate_legacy(old, new, {
-      list = function()
-        error("must not scan")
-      end,
-      marker = new .. "/.migrated-cache-layout",
-    })
-    t.eq(#again, 0)
-    os.execute("rm -rf '" .. old .. "' '" .. new .. "'")
-  end)
+      local renamed = {}
+      local moved = state_mod.migrate_legacy(old, new, {
+        list = function(dir)
+          if dir ~= old then
+            return {}
+          end
+          return {
+            "global.json",
+            "state-" .. h .. ".json",
+            "jars-" .. h .. ".json",
+            "cpp-" .. h,
+            "ktlsp",
+          }
+        end,
+        rename = function(src, dst)
+          renamed[#renamed + 1] = { src = src, dst = dst }
+          return os.rename(src, dst)
+        end,
+        mkdir = function(dir)
+          os.execute("mkdir -p '" .. dir .. "'")
+        end,
+        marker = new .. "/.migrated-cache-layout",
+      })
+      t.eq(#moved, 1, "only global.json is migrated")
+      t.raw_eq(renamed[1].dst, new .. "/global.json", "shared file lands at cache root")
+      t.raw_eq(io.open(new .. "/global.json", "r") ~= nil, true)
+      t.raw_eq(io.open(old .. "/ktlsp", "r") ~= nil, true, "ktlsp stays in data")
+      t.raw_eq(
+        io.open(old .. "/state-" .. h .. ".json", "r") ~= nil,
+        true,
+        "legacy state stays in data"
+      )
+      t.raw_eq(
+        io.open(old .. "/jars-" .. h .. ".json", "r") ~= nil,
+        true,
+        "legacy jars stay in data"
+      )
+      t.raw_eq(
+        io.open(new .. "/aosp-" .. h, "r") == nil,
+        true,
+        "no stale aosp-<hash> folder is recreated"
+      )
+      -- Second call is a no-op: marker present.
+      local again = state_mod.migrate_legacy(old, new, {
+        list = function()
+          error("must not scan")
+        end,
+        marker = new .. "/.migrated-cache-layout",
+      })
+      t.eq(#again, 0)
+      os.execute("rm -rf '" .. old .. "' '" .. new .. "'")
+    end
+  )
 
   t.it("does not write the done marker when a rename fails (retries next time)", function()
     local state_mod = require("aosp-nav.state")

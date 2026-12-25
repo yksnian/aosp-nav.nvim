@@ -843,21 +843,27 @@ function Store:remove_cache(root)
   invalidate(self:settings_file(root))
 end
 
----One-time migration from the legacy single-directory layout
----(stdpath("data")/aosp-nav holding global.json + state-<h>/jars-<h>/cpp-<h>)
----to the split layout (cache/aosp-nav with per-checkout aosp-<h>/ folders).
+---One-time migration of the SHARED files from the legacy single-directory
+---layout (stdpath("data")/aosp-nav) to the split layout
+---(stdpath("cache")/aosp-nav).
 ---
 ---  global.json            -> cache root (shared, unchanged content)
----  state-<h>.json         -> cache root/aosp-<h>/state.json
----  jars-<h>.json          -> cache root/aosp-<h>/jars.json
----  cpp-<h>/               -> cache root/aosp-<h>/cpp/
 ---  kotlin-workspace/      -> cache root (shared)
+---  state-<h>.json         -> LEFT ALONE in data (dead legacy data)
+---  jars-<h>.json          -> LEFT ALONE in data (dead legacy data)
+---  cpp-<h>/               -> LEFT ALONE in data (dead legacy data)
 ---  ktlsp/                 -> LEFT ALONE in data (downloaded binary)
 ---
----The <h> suffix is the same djb2(root) the new folder uses, so no root
----lookup is needed. A marker file makes this run at most once; failures on
----individual entries are tolerated (a cache miss just triggers a rescan).
----`deps` may inject { list, rename, mkdir, marker } for plain-Lua tests.
+---Per-checkout legacy artifacts are deliberately not imported: their old
+---"aosp-<h>" folder name predates readable <slug>-<h> checkout folders, and
+---the djb2 hash alone cannot recover the checkout slug. Resurrecting them
+---used to recreate stale "aosp-<h>" folders in the cache whenever a user
+---cleared the cache without clearing data. A cache miss simply triggers a
+---fresh scan under the new folder.
+---
+---A marker file makes this run at most once; failures on individual items are
+---tolerated (a cache miss just triggers a rescan). `deps` may inject
+---{ list, rename, mkdir, marker } for plain-Lua tests.
 ---Returns the list of migrated item names.
 function M.migrate_legacy(old_base, new_base, deps)
   deps = deps or {}
@@ -888,42 +894,13 @@ function M.migrate_legacy(old_base, new_base, deps)
   end
 
   for _, name in ipairs(list(old_base) or {}) do
-    if name == "global.json" then
-      try_move(name, pathutil.join(old_base, name), pathutil.join(new_base, "global.json"))
-    elseif name == "kotlin-workspace" then
-      try_move(name, pathutil.join(old_base, name), pathutil.join(new_base, "kotlin-workspace"))
-    else
-      local h = name:match("^state%-([0-9a-f]+)%.json$")
-      if h then
-        try_move(
-          name,
-          pathutil.join(old_base, name),
-          pathutil.join(new_base, "aosp-" .. h, "state.json")
-        )
-      else
-        h = name:match("^jars%-([0-9a-f]+)%.json$")
-        if h then
-          try_move(
-            name,
-            pathutil.join(old_base, name),
-            pathutil.join(new_base, "aosp-" .. h, "jars.json")
-          )
-        else
-          h = name:match("^cpp%-([0-9a-f]+)$")
-          if h then
-            try_move(
-              name,
-              pathutil.join(old_base, name),
-              pathutil.join(new_base, "aosp-" .. h, "cpp")
-            )
-          end
-        end
-      end
+    if name == "global.json" or name == "kotlin-workspace" then
+      try_move(name, pathutil.join(old_base, name), pathutil.join(new_base, name))
     end
   end
 
   -- Write the "done" marker only when every recognised item was migrated.
-  -- A px cross-device rename can fail for some entries; writing the marker
+  -- A cross-device rename can fail for some entries; writing the marker
   -- unconditionally would make the migration permanently skip the leftovers.
   if eligible == #moved then
     pcall(function()
