@@ -1091,6 +1091,150 @@ t.describe("E2E: clangd channel", function()
     )
   end)
 
+  t.it("own clangd flags are a set across checkouts, not one global slot", function()
+    local controller = require("aosp-nav.clangd.controller")
+    local clangd_args = require("aosp-nav.clangd.clangd_args")
+    local store = aosp_nav._store()
+    local other = "/tmp/aosp-nav-e2e-second-tree"
+    os.execute("rm -rf '" .. other .. "'")
+    mkdirs(other .. "/build/soong")
+    touch(other .. "/build/envsetup.sh")
+    mkdirs(other .. "/out/soong")
+    touch(other .. "/out/soong/module_bp_cc_deps.json")
+    local saved = store:global_load().own_clangd_args
+    controller._reset()
+    local function cdb_flag(args)
+      for _, a in ipairs(args or {}) do
+        if a:sub(1, #clangd_args.CC_DIR_FLAG + 1) == clangd_args.CC_DIR_FLAG .. "=" then
+          return a
+        end
+      end
+      return nil
+    end
+    local ok, err = pcall(function()
+      local cfg_a = { cmd = { "clangd", "--background-index" } }
+      controller.on_new_config(cfg_a, AOSP)
+      local flag_a = cdb_flag(cfg_a.cmd)
+      t.truthy(flag_a, "first checkout got a CDB flag")
+
+      local cfg_b = { cmd = { "clangd", "--background-index" } }
+      controller.on_new_config(cfg_b, other)
+      local flag_b = cdb_flag(cfg_b.cmd)
+      t.truthy(flag_b, "second checkout got a CDB flag")
+      t.truthy(flag_b ~= flag_a, "second checkout did not inherit the first CDB")
+      t.truthy(flag_b:find("second%-tree%-", 1, false), "flag points at the second checkout")
+
+      -- A legacy on_new_config reload hands back the cmd our plugin last wrote
+      -- for A; it must strip ONLY our own flag and keep A's CDB, never treating
+      -- B's flag (or A's) as a user-configured flag.
+      local cfg_a2 = { cmd = { "clangd", "--background-index", flag_a } }
+      controller.on_new_config(cfg_a2, AOSP)
+      local seen, count = nil, 0
+      for _, a in ipairs(cfg_a2.cmd) do
+        if a:sub(1, #clangd_args.CC_DIR_FLAG + 1) == clangd_args.CC_DIR_FLAG .. "=" then
+          seen = a
+          count = count + 1
+        end
+      end
+      t.eq(count, 1, "exactly one --compile-commands-dir remains")
+      t.raw_eq(seen, flag_a, "first checkout's CDB is still authoritative")
+      local own = store:global_load().own_clangd_args or {}
+      t.truthy(own[1] and own[2], "both checkouts' flags are remembered")
+      local has_a, has_b = false, false
+      for _, a in ipairs(own) do
+        if a == flag_a then
+          has_a = true
+        end
+        if a == flag_b then
+          has_b = true
+        end
+      end
+      t.raw_eq(has_a and has_b, true, "own_clangd_args holds the set of all flags we wrote")
+    end)
+    store:global_update(function(g)
+      g.own_clangd_args = saved
+      return g
+    end)
+    controller._reset()
+    os.execute("rm -rf '" .. other .. "'")
+    if not ok then
+      error(err)
+    end
+  end)
+
+  t.it("a directory root_dir never seeds the bp tier; a real file does", function()
+    local controller = require("aosp-nav.clangd.controller")
+    local clangd_args = require("aosp-nav.clangd.clangd_args")
+    local bp_tree = "/tmp/aosp-nav-e2e-bp-tree"
+    os.execute("rm -rf '" .. bp_tree .. "'")
+    mkdirs(bp_tree .. "/build/soong")
+    touch(bp_tree .. "/build/envsetup.sh")
+    mkdirs(bp_tree .. "/system/netd/server")
+    touch(bp_tree .. "/system/netd/server/Android.bp")
+    shim.set_active_file("/tmp/plain-project/src/main.cpp", "cpp")
+    controller._reset()
+    local function cdb_flag(args)
+      for _, a in ipairs(args or {}) do
+        if a:sub(1, #clangd_args.CC_DIR_FLAG + 1) == clangd_args.CC_DIR_FLAG .. "=" then
+          return a
+        end
+      end
+      return nil
+    end
+    local ok, err = pcall(function()
+      local cfg_dir = { cmd = { "clangd", "--background-index" } }
+      controller.on_new_config(cfg_dir, bp_tree .. "/system/netd/server")
+      t.raw_eq(cdb_flag(cfg_dir.cmd), nil, "no CDB flag for a directory root_dir with no bp hint")
+      local st = controller._state()[bp_tree]
+      t.raw_eq(st and st.origin, "none", "origin stays none until a real file arrives")
+
+      local src = bp_tree .. "/system/netd/server/NetdClient.cpp"
+      touch(src)
+      local cfg_file = { cmd = { "clangd", "--background-index" } }
+      controller.on_new_config(cfg_file, src)
+      t.truthy(cdb_flag(cfg_file.cmd), "a real file path seeds the bp tier")
+      t.truthy(cdb_flag(cfg_file.cmd):find("bp%-tree%-", 1, false), "CDB is this checkout's")
+    end)
+    controller._reset()
+    os.execute("rm -rf '" .. bp_tree .. "'")
+    if not ok then
+      error(err)
+    end
+  end)
+
+  t.it("a client whose root_dir sits above the checkout still receives arg updates", function()
+    local controller = require("aosp-nav.clangd.controller")
+    local saved_clients = shim.shim.clients
+    local saved_async = shim.shim.defer_async
+    local saved_queue = shim.shim.defer_queue
+    shim.set_active_file(AOSP .. "/system/netd/server/NetdClient.cpp", "cpp")
+    controller._reset()
+    shim.shim.defer_async = true
+    shim.shim.defer_queue = {}
+    local ok, err = pcall(function()
+      local wrapper = controller.native_cmd({ "clangd" })
+      -- lspconfig's root_markers lifted /tmp above the checkout; the real
+      -- hook resolves AOSP via the active buffer fallback.
+      wrapper({}, { root_dir = "/tmp" })
+      shim.shim.clients = {
+        {
+          id = 909,
+          name = "clangd",
+          config = { name = "clangd", root_dir = "/tmp", cmd = wrapper },
+        },
+      }
+      controller._apply_args_to_running(AOSP, { origin = "compdb", cdb_dir = "/tmp/new-cdb" })
+      t.eq(#shim.shim.defer_queue, 1, "the lifted-root client was matched and scheduled")
+    end)
+    shim.shim.clients = saved_clients
+    shim.shim.defer_async = saved_async
+    shim.shim.defer_queue = saved_queue
+    controller._reset()
+    if not ok then
+      error(err)
+    end
+  end)
+
   t.it("a user-configured flag wins", function()
     local controller = require("aosp-nav.clangd.controller")
     local new_config = { cmd = { "clangd", "--compile-commands-dir=/mine" } }
